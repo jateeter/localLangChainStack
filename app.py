@@ -271,9 +271,31 @@ async def health(request):
     return JSONResponse({"status": "ok"})
 
 
+# No data leaves the install (#2): only Ollama is reached. langsmith is a hard
+# dependency of langchain-core, so its switches are refused here rather than
+# trusted to stay unset. langsmith reads each name under both prefixes.
+OUTBOUND_SWITCHES = [
+    f"{prefix}_{name}"
+    for prefix in ("LANGSMITH", "LANGCHAIN")
+    for name in ("TRACING", "TRACING_V2", "GATEWAY", "GATEWAY_API_KEY")
+]
+
+
+def refuse_outbound_switches(environ=os.environ) -> None:
+    """Refuse to start when LangSmith tracing or its gateway is switched on."""
+    on = [
+        name
+        for name in OUTBOUND_SWITCHES
+        if environ.get(name, "").strip().lower() not in ("", "false", "0")
+    ]
+    if on:
+        raise RuntimeError(f"LangSmith tracing or gateway is switched on ({', '.join(on)}); no data leaves the install.")
+
+
 def create_app(state_dir: str | os.PathLike, behaviors_dir: str | os.PathLike | None = None) -> Starlette:
     """The service. `behaviors_dir` holds runtime-neutral behaviors (`*.agent.json`,
     RE_BEHAVIORS_DIR); each is a skill on the card and runs when a dispatch names it."""
+    refuse_outbound_switches()
     runtime = Runtime(state_dir)
     behaviors = load_behaviors(behaviors_dir)
     app_card = build_card(behaviors)
