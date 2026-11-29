@@ -1,6 +1,6 @@
 # localLangChainStack Guidance
 
-Last reviewed: 2026-11-23
+Last reviewed: 2026-11-29
 
 See `/Users/johnt/workspace/GitHub/CLAUDE.md` for the integrated application map. Update both this file and the root map when this stack's role, its A2A surface, its model or transport wiring, or its suite integration changes.
 
@@ -41,12 +41,13 @@ The masters are in RealityEngine_CI. Follow them, not this file, when they diffe
 - `behaviors.py`: runtime-neutral agent behaviors (RealityEngine_Machines `schemas/agent-behavior.schema.json`) rendered for A2A, at the template level of #3. Each is a card skill; `dispatch.skill` selects it; the reply's completion fields are parsed into a `completion` artifact. `deterministic-tool` behaviors are refused.
 - `test_behaviors.py`: behavior tests, including loading the 16 ai-governance-regime behaviors when RealityEngine_Machines is beside this checkout.
 - `test_app.py`: unit tests. Inference is stubbed, and no Ollama is needed.
+- `check_deps.py`: the dependency and licence check (#2). The Dockerfile runs it on the resolved tree, so an image with a refused package (`langgraph-api`, a sunset LangChain package) or a licence off the allowed list is never built. It writes the licence inventory to `/app/bom/python-licences.json` for the release bill of materials. `test_check_deps.py` tests it.
 - `Dockerfile`, `docker-compose.yml`, `.env.example`: the local container.
 
 ## Key Commands
 
 ```bash
-python -m unittest -v test_app test_behaviors   # with requirements.txt (and httpx) installed
+python -m unittest -v test_app test_behaviors test_check_deps   # with requirements.txt (and httpx) installed
 docker compose config
 docker compose up --build -d
 curl -s http://127.0.0.1:8090/.well-known/agent-card.json
@@ -62,7 +63,7 @@ A local green says this checkout's tests pass. Integrated verification (the `acs
 - **Replies return only over A2A,** through the dispatching engine's A2A handler and governance port. Never use a webhook or a direct call to a PE.
 - **The universe model:** `nemotron-3-nano:4b-mlx`, never the plain `:4b` (GGUF). Never send `format` (JSON mode or a schema), because the MLX runner refuses it for this family.
 - **Maintained LangChain packages only:** `langchain-core`, `langchain-ollama`, `langgraph`, `langgraph-prebuilt` and the like. Never `langchain-community` or another sunset or unmaintained package, never `langgraph-api`. A deprecation warning from a LangChain package is a defect.
-- **No data leaves the install.** LangSmith tracing and LangChain cloud telemetry stay off. The only outbound connection is to the configured Ollama.
+- **No data leaves the install.** LangSmith tracing and LangChain cloud telemetry stay off. The only outbound connection is to the configured Ollama. `langsmith` is a hard dependency of `langchain-core`, so the service refuses to start if a `LANGSMITH_`/`LANGCHAIN_` tracing or gateway switch is on (`refuse_outbound_switches`).
 - **Transport:** TLS 1.3 only. mTLS to RealityEngine entities, TLS-only to external parties, and Ollama through the suite's TLS front (#8). Today the listener is plain HTTP on loopback, an open gap, not the design.
 - **Tools are bound per assistant, never server-wide.** That is the deficiency OpenClaw couldn't close (RealityEngine_CI#714).
 

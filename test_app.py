@@ -143,5 +143,16 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         invoke.assert_not_awaited()
 
 
+class OutboundSwitchTests(unittest.TestCase):
+    def test_unset_or_false_starts(self):
+        app.refuse_outbound_switches({})
+        app.refuse_outbound_switches({"LANGSMITH_TRACING": "false", "LANGCHAIN_TRACING_V2": "0"})
+
+    def test_tracing_or_gateway_refuses(self):
+        for name in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", "LANGSMITH_GATEWAY", "LANGSMITH_GATEWAY_API_KEY"):
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                app.refuse_outbound_switches({name: "true"})
+
+
 if __name__ == "__main__":
     unittest.main()
