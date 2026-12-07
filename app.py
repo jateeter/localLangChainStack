@@ -37,6 +37,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+import lane_tls
 from behaviors import Behavior, load_behaviors
 
 logger = logging.getLogger(__name__)
@@ -59,10 +60,14 @@ def chat_model() -> ChatOllama:
     # Never pass `format` (JSON mode or a schema): Ollama's MLX runner refuses
     # structured output for the nemotron-3-nano family (RealityEngine_CI
     # docs/OLLAMA_INTEGRATION.md). Expected keys belong in the prompt.
-    return ChatOllama(
-        model=os.getenv("OLLAMA_MODEL", UNIVERSE_MODEL),
-        base_url=os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434"),
-    )
+    kwargs: dict[str, Any] = {
+        "model": os.getenv("OLLAMA_MODEL", UNIVERSE_MODEL),
+        "base_url": os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434"),
+    }
+    client_kwargs = lane_tls.ollama_client_kwargs()
+    if client_kwargs:
+        kwargs["client_kwargs"] = client_kwargs
+    return ChatOllama(**kwargs)
 
 
 async def respond(state: GraphState) -> dict:
@@ -432,7 +437,9 @@ class GraphExecutor(AgentExecutor):
         await TaskUpdater(event_queue, context.task_id, context.context_id).cancel()
 
 
-public_url = os.getenv("A2A_PUBLIC_URL", "http://127.0.0.1:8090").rstrip("/")
+def _public_url() -> str:
+    scheme = "https" if lane_tls.enabled() else "http"
+    return os.getenv("A2A_PUBLIC_URL", f"{scheme}://127.0.0.1:8090").rstrip("/")
 
 
 def behavior_skill(b: Behavior) -> AgentSkill:
@@ -448,7 +455,7 @@ def build_card(behaviors: dict[str, Behavior]) -> AgentCard:
         description="A local LangGraph agent backed by an Ollama chat model.",
         version="0.1.0",
         supported_interfaces=[
-            AgentInterface(url=f"{public_url}/a2a", protocol_binding="JSONRPC", protocol_version="1.0")
+            AgentInterface(url=f"{_public_url()}/a2a", protocol_binding="JSONRPC", protocol_version="1.0")
         ],
         capabilities=AgentCapabilities(
             streaming=True,

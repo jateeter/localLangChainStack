@@ -64,7 +64,7 @@ A local green says this checkout's tests pass. Integrated verification (the `acs
 - **The universe model:** `nemotron-3-nano:4b-mlx`, never the plain `:4b` (GGUF). Never send `format` (JSON mode or a schema), because the MLX runner refuses it for this family.
 - **Maintained LangChain packages only:** `langchain-core`, `langchain-ollama`, `langgraph`, `langgraph-prebuilt` and the like. Never `langchain-community` or another sunset or unmaintained package, never `langgraph-api`. A deprecation warning from a LangChain package is a defect.
 - **No data leaves the install.** LangSmith tracing and LangChain cloud telemetry stay off. The only outbound connection is to the configured Ollama. `langsmith` is a hard dependency of `langchain-core`, so the service refuses to start if a `LANGSMITH_`/`LANGCHAIN_` tracing or gateway switch is on (`refuse_outbound_switches`).
-- **Transport:** TLS 1.3 only. mTLS to RealityEngine entities, TLS-only to external parties, and Ollama through the suite's TLS front (#8). Today the listener is plain HTTP on loopback, an open gap, not the design.
+- **Transport:** TLS 1.3 only (`re-transport-2026.11`, `lane_tls.py`, `serve.py`, `healthcheck.py`, `docker-compose.tls.yml`, #8). Setting `RE_TLS_CERT`/`RE_TLS_KEY`/`RE_TLS_CA` (plus optional `RE_TLS_CRL`) enables TLS 1.3 with mTLS on `/a2a` + `/.well-known/agent-card.json` (`CERT_REQUIRED`), advertises `https://.../a2a` on the Agent Card, and verifies Ollama's TLS front with the same lane CA and client cert. Plain HTTP on loopback remains only when `RE_TLS_CERT` is unset.
 - **Tools are bound per assistant, never server-wide.** That is the deficiency OpenClaw couldn't close (RealityEngine_CI#714).
 
 ## Standing rules
