@@ -19,7 +19,7 @@ RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
     && mkdir -p /app/bom && python check_deps.py --bom /app/bom/python-licences.json \
     && useradd --create-home --uid 10001 app \
     && mkdir -p /data && chown app:app /data
-COPY app.py behaviors.py assistants.py capability.py tools.py mcp_acs.py lane_tls.py serve.py healthcheck.py ./
+COPY app.py behaviors.py assistants.py capability.py tools.py mcp_acs.py ifrs_workflow.py lane_tls.py serve.py healthcheck.py ./
 USER app
 # Tasks, LangGraph checkpoints and the dispatch index (RE_LANGSTACK_STATE_DIR).
 VOLUME ["/data"]
