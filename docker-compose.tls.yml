@@ -1,0 +1,26 @@
+# Lane TLS overlay (localLangChainStack#8, RealityEngine_CI#668):
+# serves A2A over TLS 1.3 with mTLS and reaches Ollama through its TLS front.
+# Used on top of docker-compose.yml, never alone:
+#
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml \
+#   LANGSTACK_TLS_DIR=<dir> LANGSTACK_OLLAMA_URL=https://host.docker.internal:11443 \
+#   docker compose up -d
+
+services:
+  langgraph-agent:
+    environment:
+      RE_TLS_CERT: /run/re-tls/service/chain.pem
+      RE_TLS_KEY: /run/re-tls/service/key.pem
+      RE_TLS_CA: /run/re-tls/ca.crt
+      RE_TLS_CRL: /run/re-tls/ca.crl
+      A2A_PUBLIC_URL: ${A2A_PUBLIC_URL:-https://127.0.0.1:${LANGSTACK_PORT:-8090}}
+      OLLAMA_BASE_URL: ${LANGSTACK_OLLAMA_URL:?set LANGSTACK_OLLAMA_URL to Ollama's TLS front}
+    volumes:
+      - ${LANGSTACK_TLS_DIR:?set LANGSTACK_TLS_DIR to the lane TLS directory}/agent:/run/re-tls/service:ro
+      - ${LANGSTACK_TLS_DIR}/ca.crt:/run/re-tls/ca.crt:ro
+      - ${LANGSTACK_TLS_DIR}/ca.crl:/run/re-tls/ca.crl:ro
+    healthcheck:
+      test: ["CMD", "python", "healthcheck.py", "8090"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
