@@ -37,12 +37,16 @@ The masters are in RealityEngine_CI. Follow them, not this file, when they diffe
 
 ## Codebase Map
 
-- `app.py`: the LangGraph graph, the A2A executor, the Agent Card, and the Starlette app (`/healthz`, `/.well-known/agent-card.json`, `/a2a` JSON-RPC).
-- `behaviors.py`: runtime-neutral agent behaviors (RealityEngine_Machines `schemas/agent-behavior.schema.json`) rendered for A2A, at the template level of #3. Each is a card skill; `dispatch.skill` selects it; the reply's completion fields are parsed into a `completion` artifact. `deterministic-tool` behaviors are refused.
-- `test_behaviors.py`: behavior tests, including loading the 16 ai-governance-regime behaviors when RealityEngine_Machines is beside this checkout.
-- `test_app.py`: unit tests. Inference is stubbed, and no Ollama is needed.
-- `check_deps.py`: the dependency and licence check (#2). The Dockerfile runs it on the resolved tree, so an image with a refused package (`langgraph-api`, a sunset LangChain package) or a licence off the allowed list is never built. It writes the licence inventory to `/app/bom/python-licences.json` for the release bill of materials. `test_check_deps.py` tests it.
-- `Dockerfile`, `docker-compose.yml`, `.env.example`: the local container.
+- `app.py`: the 2-node LangGraph graph (`respond` → `review_gate` using `langgraph.types.interrupt` / `Command(resume=...)`), `AsyncSqliteSaver` checkpointer + `parked_threads` persistence (`#4`), A2A executor, Agent Card, and Starlette app (`/healthz`, `/.well-known/agent-card.json`, `/a2a` JSON-RPC, plus per-assistant CRUD/Card/A2A routes).
+- `assistants.py`: SQLite-backed `AssistantRegistry` (`#3`) managing clone agents (`create`, monotonic `update` versions with parked-step version pinning, `delete` purging checkpoints/threads/store namespace).
+- `capability.py`: D8-compatible EdDSA (`Ed25519`) step-capability verifier (`#5`) with persistent `jti` replay protection and frame/continuation/thread isolation.
+- `tools.py`: per-assistant `ScopedToolExecutor` (`#5`, `RealityEngine_CI#714`), `read_pinned_document` (pinned revision + SHA-256 verification), and `GovernanceCallbackHandler` for K7 hooks.
+- `mcp_acs.py`: `AcsMcpSession` and RFC 8785 JCS/SHA-256 `SessionAuditChain` (`#16`, K10) wrapping MCP `initialize`, `resources/*`, `prompts/*`, `notifications/*`, and `tools/call` through fail-closed ACS governance hooks.
+- `ifrs_workflow.py`: migrated IFRS document stewardship (`#19`, `localOpenClawStack#82–#85`), providing `ifrs_stewardship_behaviors()`, `VersionedArtifactOutbox` (atomic SQLite CAS revisions + generation guard), and `ScopedRagClient` (frame- & scope-locked RAG retrieval with SHA-256 receipts).
+- `behaviors.py`: runtime-neutral agent behaviors (RealityEngine_Machines `schemas/agent-behavior.schema.json`, plus optional `documentWorkflowBinding` per `#19`) rendered for A2A. `deterministic-tool` behaviors are refused.
+- `test_behaviors.py`, `test_app.py`, `test_assistants.py`, `test_capability.py`, `test_mcp_acs.py`, `test_ifrs_workflow.py`: unit & ASGI workflow tests with stubbed inference/transports.
+- `check_deps.py`: the dependency and licence check (`#2`). The Dockerfile runs it on the resolved tree, so an image with a refused package (`langgraph-api`, a sunset LangChain package) or a licence off the allowed list is never built. It writes the licence inventory to `/app/bom/python-licences.json` for the release bill of materials. `test_check_deps.py` tests it.
+- `Dockerfile`, `docker-compose.yml`, `docker-compose.tls.yml`, `.env.example`: the local container.
 
 ## Key Commands
 

@@ -42,6 +42,16 @@ REFUSED_ROLES = {"deterministic-tool": "its result must come from a tool, and th
 
 
 @dataclass(frozen=True)
+class DocumentWorkflowBinding:
+    role: str
+    stewardship_duties: tuple[str, ...] = ()
+    allowed_tools: tuple[str, ...] = ()
+    required_scopes: tuple[str, ...] = ()
+    outbox_target: str | None = None
+    rag_scope: str | None = None
+
+
+@dataclass(frozen=True)
 class Behavior:
     behavior_id: str
     display_name: str
@@ -53,6 +63,7 @@ class Behavior:
     fields: tuple[tuple[str, str], ...]  # (response key, value type)
     workflow: str | None
     capabilities: tuple[str, ...]
+    document_workflow_binding: DocumentWorkflowBinding | None = None
 
     @property
     def refusal(self) -> str | None:
@@ -63,7 +74,21 @@ class Behavior:
         return None
 
     def system_prompt(self) -> str:
-        return f"{self.instructions}\n\nOUTPUT CONTRACT\n{self.output_contract}"
+        parts = [self.instructions]
+        if self.document_workflow_binding is not None:
+            b = self.document_workflow_binding
+            binding_lines = [f"DOCUMENT WORKFLOW BINDING ({b.role})"]
+            if b.stewardship_duties:
+                binding_lines.append("Stewardship duties: " + "; ".join(b.stewardship_duties))
+            if b.allowed_tools:
+                binding_lines.append("Bound tools: " + ", ".join(b.allowed_tools))
+            if b.outbox_target:
+                binding_lines.append(f"Outbox target: {b.outbox_target}")
+            if b.rag_scope:
+                binding_lines.append(f"Scoped RAG corpus: {b.rag_scope}")
+            parts.append("\n".join(binding_lines))
+        parts.append(f"OUTPUT CONTRACT\n{self.output_contract}")
+        return "\n\n".join(parts)
 
     def parse_completion(self, text: str) -> dict:
         """The completion fields the reply states, by the output contract's `<field>: <value>` pairs.
@@ -87,6 +112,24 @@ class Behavior:
                 "complete": all(v is not None for v in values.values())}
 
 
+def _parse_document_workflow_binding(raw: object) -> DocumentWorkflowBinding | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("documentWorkflowBinding must be an object")
+    role = str(raw.get("role") or "").strip()
+    if not role:
+        raise ValueError("documentWorkflowBinding.role is required")
+    return DocumentWorkflowBinding(
+        role=role,
+        stewardship_duties=tuple(str(x) for x in (raw.get("stewardshipDuties") or ()) if str(x).strip()),
+        allowed_tools=tuple(str(x) for x in (raw.get("allowedTools") or ()) if str(x).strip()),
+        required_scopes=tuple(str(x) for x in (raw.get("requiredScopes") or ()) if str(x).strip()),
+        outbox_target=(str(raw["outboxTarget"]).strip() if raw.get("outboxTarget") else None),
+        rag_scope=(str(raw["ragScope"]).strip() if raw.get("ragScope") else None),
+    )
+
+
 def from_document(doc: dict) -> Behavior:
     if not str(doc.get("schemaVersion", "")).startswith("1."):
         raise ValueError(f"unsupported behavior schemaVersion {doc.get('schemaVersion')!r}")
@@ -106,6 +149,7 @@ def from_document(doc: dict) -> Behavior:
         fields=fields,
         workflow=(doc.get("dispatch") or {}).get("workflow"),
         capabilities=tuple(doc.get("capabilities", [])),
+        document_workflow_binding=_parse_document_workflow_binding(doc.get("documentWorkflowBinding")),
     )
 
 
