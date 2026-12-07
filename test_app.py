@@ -31,12 +31,14 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         await self.stop()
         self.state.cleanup()
 
-    async def send(self, parts, metadata=None, context_id=None, extensions=None, **configuration):
+    async def send(self, parts, metadata=None, context_id=None, task_id=None, extensions=None, **configuration):
         message = {"messageId": "test", "role": "ROLE_USER", "parts": parts}
         if metadata is not None:
             message["metadata"] = metadata
         if context_id is not None:
             message["contextId"] = context_id
+        if task_id is not None:
+            message["taskId"] = task_id
         headers = {"A2A-Version": "1.0"}
         if extensions is not None:
             headers["A2A-Extensions"] = extensions
@@ -244,6 +246,193 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
         invoke.assert_not_awaited()
 
+    async def test_park_and_resume_identical_across_restart(self):
+        async def _run_park_resume(restart_between: bool) -> list[dict]:
+            state_dir = tempfile.TemporaryDirectory()
+            try:
+                application = app.create_app(state_dir.name)
+                await application.state.runtime.start()
+                client = httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url="http://test")
+                ctx_id = "re:ctx:cont:asset-park-1:k1"
+                park_ext = {
+                    "profile": ["dispatch", "frame"],
+                    "dispatch": {"instanceUuid": "inst-1", "dispatchId": "disp-park-1"},
+                    "context": {"scope": "continuation", "contextId": ctx_id},
+                    "frame": {
+                        "assetId": "asset-park-1",
+                        "documents": [{"uri": "https://assets.local.test/pods/doc.ttl", "revision": "r1", "sha256": "c" * 64}],
+                        "continuation": {"continuationId": "k1", "generation": 1, "park": True, "parkReason": "reviewer_signoff"},
+                    },
+                }
+                model = Mock()
+                model.ainvoke = AsyncMock(return_value=Mock(text="draft assessment awaiting signoff"))
+                with patch.object(app, "ChatOllama", return_value=model):
+                    park_resp = await client.post(
+                        "/a2a",
+                        headers={"A2A-Version": "1.0", "A2A-Extensions": EXT},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "SendMessage",
+                            "params": {
+                                "message": {
+                                    "messageId": "m-park",
+                                    "role": "ROLE_USER",
+                                    "contextId": ctx_id,
+                                    "parts": [{"text": "assess doc"}],
+                                    "metadata": {EXT: park_ext},
+                                },
+                                "configuration": {},
+                            },
+                        },
+                    )
+                self.assertEqual(park_resp.status_code, 200)
+                parked_task = park_resp.json()["result"]["task"]
+                self.assertEqual(parked_task["status"]["state"], "TASK_STATE_INPUT_REQUIRED")
+                park_artifacts = {a["name"]: a for a in parked_task["artifacts"]}
+                self.assertEqual(park_artifacts["return"]["parts"][0]["data"]["outcome"], "park")
+                self.assertEqual(park_artifacts["return"]["parts"][0]["data"]["echo"]["continuationId"], "k1")
+                model.ainvoke.assert_awaited_once()
+
+                if restart_between:
+                    await client.aclose()
+                    await application.state.runtime.stop()
+                    application = app.create_app(state_dir.name)
+                    await application.state.runtime.start()
+                    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url="http://test")
+                    persisted = (
+                        await client.post(
+                            "/a2a",
+                            headers={"A2A-Version": "1.0"},
+                            json={"jsonrpc": "2.0", "id": 2, "method": "GetTask", "params": {"id": parked_task["id"]}},
+                        )
+                    ).json()["result"]
+                    self.assertEqual(persisted["status"]["state"], "TASK_STATE_INPUT_REQUIRED")
+
+                resume_ext = {
+                    "profile": ["dispatch", "frame"],
+                    "dispatch": {"instanceUuid": "inst-1", "dispatchId": "disp-resume-1"},
+                    "context": {"scope": "continuation", "contextId": ctx_id},
+                    "frame": {
+                        "assetId": "asset-park-1",
+                        "documents": [{"uri": "https://assets.local.test/pods/doc.ttl", "revision": "r1", "sha256": "c" * 64}],
+                        "continuation": {
+                            "continuationId": "k1",
+                            "generation": 1,
+                            "resume": {"decision": "approved", "reviewer": "bob"},
+                        },
+                    },
+                }
+                with patch.object(app, "ChatOllama", side_effect=AssertionError("Resume must not re-run LLM")):
+                    resume_resp = await client.post(
+                        "/a2a",
+                        headers={"A2A-Version": "1.0", "A2A-Extensions": EXT},
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "SendMessage",
+                            "params": {
+                                "message": {
+                                    "messageId": "m-resume",
+                                    "role": "ROLE_USER",
+                                    "contextId": ctx_id,
+                                    "parts": [{"text": "resume k1"}],
+                                    "metadata": {EXT: resume_ext},
+                                },
+                                "configuration": {},
+                            },
+                        },
+                    )
+                resumed_task = resume_resp.json()["result"]["task"]
+                self.assertEqual(resumed_task["status"]["state"], "TASK_STATE_COMPLETED")
+                out = [
+                    {
+                        "name": a["name"],
+                        "parts": a["parts"],
+                        "returnBody": a["parts"][0].get("data") if a["name"] == "return" else None,
+                    }
+                    for a in resumed_task["artifacts"]
+                ]
+                await client.aclose()
+                await application.state.runtime.stop()
+                return out
+            finally:
+                state_dir.cleanup()
+
+        without_restart = await _run_park_resume(restart_between=False)
+        with_restart = await _run_park_resume(restart_between=True)
+        self.assertEqual(app.jcs_dumps(without_restart), app.jcs_dumps(with_restart))
+        self.assertEqual(without_restart[1]["returnBody"]["outcome"], "return")
+        self.assertEqual(
+            without_restart[1]["returnBody"]["return"]["resume"],
+            {"decision": "approved", "reviewer": "bob"},
+        )
+
+    async def test_unauthorized_or_mismatched_resume_is_rejected(self):
+        unparked_resume = {
+            EXT: {
+                "profile": ["dispatch", "frame"],
+                "dispatch": {"dispatchId": "d-no-park"},
+                "context": {"scope": "continuation", "contextId": "re:ctx:cont:never-parked:k1"},
+                "frame": {
+                    "assetId": "never-parked",
+                    "continuation": {"continuationId": "k1", "generation": 1, "resume": {"decision": "approved"}},
+                },
+            }
+        }
+        task = (await self.send([{"text": "resume"}], metadata=unparked_resume)).json()["result"]["task"]
+        self.assertEqual(task["status"]["state"], "TASK_STATE_REJECTED")
+
+        ctx_id = "re:ctx:cont:asset-park-2:k1"
+        park_meta = {
+            EXT: {
+                "profile": ["dispatch", "frame"],
+                "dispatch": {"dispatchId": "d-park-2"},
+                "context": {"scope": "continuation", "contextId": ctx_id},
+                "frame": {"assetId": "asset-park-2", "continuation": {"continuationId": "k1", "generation": 1, "park": True}},
+            }
+        }
+        model = Mock()
+        model.ainvoke = AsyncMock(return_value=Mock(text="outcome: park"))
+        with patch.object(app, "ChatOllama", return_value=model):
+            parked = (await self.send([{"text": "work"}], metadata=park_meta, context_id=ctx_id)).json()["result"]["task"]
+        self.assertEqual(parked["status"]["state"], "TASK_STATE_INPUT_REQUIRED")
+
+        non_resume = (
+            await self.send(
+                [{"text": "try overwrite"}],
+                metadata={
+                    EXT: {
+                        "profile": ["dispatch", "frame"],
+                        "dispatch": {"dispatchId": "d-overwrite"},
+                        "context": {"scope": "continuation", "contextId": ctx_id},
+                        "frame": {"assetId": "asset-park-2", "continuation": {"continuationId": "k1", "generation": 1}},
+                    }
+                },
+                context_id=ctx_id,
+            )
+        ).json()["result"]["task"]
+        self.assertEqual(non_resume["status"]["state"], "TASK_STATE_REJECTED")
+
+        wrong_frame_resume = (
+            await self.send(
+                [{"text": "resume wrong frame"}],
+                metadata={
+                    EXT: {
+                        "profile": ["dispatch", "frame"],
+                        "dispatch": {"dispatchId": "d-wrong-frame"},
+                        "context": {"scope": "continuation", "contextId": ctx_id},
+                        "frame": {
+                            "assetId": "other-asset",
+                            "continuation": {"continuationId": "k1", "generation": 1, "resume": {"decision": "approved"}},
+                        },
+                    }
+                },
+                context_id=ctx_id,
+            )
+        ).json()["result"]["task"]
+        self.assertEqual(wrong_frame_resume["status"]["state"], "TASK_STATE_REJECTED")
+
 
 class OutboundSwitchTests(unittest.TestCase):
     def test_unset_or_false_starts(self):
@@ -251,9 +440,29 @@ class OutboundSwitchTests(unittest.TestCase):
         app.refuse_outbound_switches({"LANGSMITH_TRACING": "false", "LANGCHAIN_TRACING_V2": "0"})
 
     def test_tracing_or_gateway_refuses(self):
-        for name in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", "LANGSMITH_GATEWAY", "LANGSMITH_GATEWAY_API_KEY"):
+        for name in (
+            "LANGSMITH_TRACING",
+            "LANGCHAIN_TRACING_V2",
+            "LANGSMITH_GATEWAY",
+            "LANGSMITH_GATEWAY_API_KEY",
+            "LANGSMITH_API_KEY",
+            "LANGCHAIN_API_KEY",
+            "LANGSMITH_ENDPOINT",
+            "LANGCHAIN_ENDPOINT",
+        ):
             with self.subTest(name=name), self.assertRaises(RuntimeError):
                 app.refuse_outbound_switches({name: "true"})
+
+    def test_graph_makes_no_outbound_connections_when_model_stubbed(self):
+        import asyncio
+        import socket
+
+        model = Mock()
+        model.ainvoke = AsyncMock(return_value=Mock(text="offline ok"))
+        with patch.object(socket, "create_connection", side_effect=AssertionError("Unexpected outbound connection")):
+            with patch.object(app, "ChatOllama", return_value=model):
+                res = asyncio.run(app.graph.ainvoke({"prompt": "offline ping"}))
+        self.assertEqual(res["response"], "offline ok")
 
 
 if __name__ == "__main__":

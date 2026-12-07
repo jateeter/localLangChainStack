@@ -1,9 +1,11 @@
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import math
 import os
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, TypedDict
@@ -12,7 +14,7 @@ from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers.default_request_handler_v2 import DefaultRequestHandlerV2
 from a2a.server.routes.agent_card_routes import create_agent_card_routes
-from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
+from a2a.server.routes.jsonrpc_routes import JsonRpcDispatcher, create_jsonrpc_routes
 from a2a.server.tasks import DatabaseTaskStore, TaskUpdater
 from a2a.types.a2a_pb2 import (
     AgentCapabilities,
@@ -31,6 +33,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from sqlalchemy.ext.asyncio import create_async_engine
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -38,9 +41,11 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 import lane_tls
+from assistants import AssistantRecord, AssistantRegistry
 from behaviors import Behavior, load_behaviors
 
 logger = logging.getLogger(__name__)
+_CURRENT_ASSISTANT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("_current_assistant_id", default=None)
 
 
 class GraphState(TypedDict, total=False):
@@ -48,6 +53,12 @@ class GraphState(TypedDict, total=False):
     response: str
     # A behavior's system turn: its instructions and output contract (behaviors.py).
     system: str
+    model: str
+    park_requested: bool
+    park_reason: str
+    resume_decision: Any
+    assistant_id: str
+    assistant_version: int
 
 
 # The RealityEngine universe model: the MLX build of Nemotron 3 Nano 4B
@@ -56,12 +67,12 @@ class GraphState(TypedDict, total=False):
 UNIVERSE_MODEL = "nemotron-3-nano:4b-mlx"
 
 
-def chat_model() -> ChatOllama:
+def chat_model(model_name: str | None = None) -> ChatOllama:
     # Never pass `format` (JSON mode or a schema): Ollama's MLX runner refuses
     # structured output for the nemotron-3-nano family (RealityEngine_CI
     # docs/OLLAMA_INTEGRATION.md). Expected keys belong in the prompt.
     kwargs: dict[str, Any] = {
-        "model": os.getenv("OLLAMA_MODEL", UNIVERSE_MODEL),
+        "model": (model_name or "").strip() or os.getenv("OLLAMA_MODEL", UNIVERSE_MODEL),
         "base_url": os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434"),
     }
     client_kwargs = lane_tls.ollama_client_kwargs()
@@ -70,20 +81,43 @@ def chat_model() -> ChatOllama:
     return ChatOllama(**kwargs)
 
 
+def _response_requests_park(text: str) -> bool:
+    return bool(re.search(r"(?im)^\s*(?:outcome\s*:\s*park|park\s*:\s*true)\b", text or ""))
+
+
 async def respond(state: GraphState) -> dict:
-    model = chat_model()
+    model = chat_model(state.get("model"))
     system = state.get("system")
     if system:
         result = await model.ainvoke([SystemMessage(content=system), HumanMessage(content=state["prompt"])])
     else:
         result = await model.ainvoke(state["prompt"])
-    return {"response": result.text}
+    park = bool(state.get("park_requested")) or _response_requests_park(result.text)
+    out: dict[str, Any] = {"response": result.text}
+    if park:
+        out["park_requested"] = True
+        out["park_reason"] = state.get("park_reason") or "human_review_required"
+    return out
+
+
+def review_gate(state: GraphState) -> dict:
+    if not state.get("park_requested"):
+        return {}
+    decision = interrupt(
+        {
+            "reason": state.get("park_reason") or "human_review_required",
+            "response": state.get("response", ""),
+        }
+    )
+    return {"resume_decision": decision, "park_requested": False}
 
 
 builder = StateGraph(GraphState)
 builder.add_node("respond", respond)
+builder.add_node("review_gate", review_gate)
 builder.add_edge(START, "respond")
-builder.add_edge("respond", END)
+builder.add_edge("respond", "review_gate")
+builder.add_edge("review_gate", END)
 # Compiled without a checkpointer for direct use; Runtime.start() compiles the
 # served graph with the persistent one.
 graph = builder.compile()
@@ -289,10 +323,17 @@ def skill_for(context: RequestContext) -> str | None:
     return (re_extension(context).get("dispatch") or {}).get("skill")
 
 
+def assistant_id_for(context: RequestContext) -> str | None:
+    ext_aid = (re_extension(context).get("dispatch") or {}).get("assistantId")
+    if isinstance(ext_aid, str) and ext_aid.strip():
+        return ext_aid.strip()
+    return _CURRENT_ASSISTANT_ID.get()
+
+
 class Runtime:
-    """Persistent state: the A2A task store, the LangGraph checkpointer and the
-    dispatch index. Everything lives under RE_LANGSTACK_STATE_DIR and survives a
-    restart (#4)."""
+    """Persistent state: the A2A task store, the LangGraph checkpointer, the
+    assistant registry and the dispatch/park index. Everything lives under
+    RE_LANGSTACK_STATE_DIR and survives a restart (#3, #4)."""
 
     def __init__(self, state_dir: str | os.PathLike):
         # Nothing touches the filesystem until start(): importing this module
@@ -300,15 +341,29 @@ class Runtime:
         self.state_dir = Path(state_dir)
         self.engine = create_async_engine(f"sqlite+aiosqlite:///{self.state_dir / 'tasks.sqlite'}")
         self.task_store = DatabaseTaskStore(self.engine)
+        self.assistants = AssistantRegistry(self.state_dir)
         self.graph = None
         self._stack: contextlib.AsyncExitStack | None = None
         self._index: sqlite3.Connection | None = None
 
     async def start(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.assistants.start()
         self._index = sqlite3.connect(self.state_dir / "dispatches.sqlite", check_same_thread=False)
         self._index.execute(
             "CREATE TABLE IF NOT EXISTS dispatches (dispatch_id TEXT PRIMARY KEY, task_id TEXT NOT NULL)"
+        )
+        self._index.execute(
+            """
+            CREATE TABLE IF NOT EXISTS parked_threads (
+                thread_id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                assistant_id TEXT,
+                assistant_version INTEGER,
+                frame_id TEXT,
+                continuation_id TEXT
+            )
+            """
         )
         self._index.commit()
         self._stack = contextlib.AsyncExitStack()
@@ -326,6 +381,7 @@ class Runtime:
         if self._index is not None:
             self._index.close()
             self._index = None
+        self.assistants.stop()
         await self.engine.dispose()
 
     def claim_dispatch(self, dispatch_id: str, task_id: str) -> str | None:
@@ -343,6 +399,57 @@ class Runtime:
             ).fetchone()
             return row[0] if row else None
 
+    def record_parked(
+        self,
+        thread_id: str,
+        task_id: str,
+        *,
+        assistant_id: str | None = None,
+        assistant_version: int | None = None,
+        frame_id: str | None = None,
+        continuation_id: str | None = None,
+    ) -> None:
+        with self._index:
+            self._index.execute(
+                """
+                INSERT OR REPLACE INTO parked_threads
+                    (thread_id, task_id, assistant_id, assistant_version, frame_id, continuation_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (thread_id, task_id, assistant_id, assistant_version, frame_id, continuation_id),
+            )
+
+    def get_parked(self, thread_id: str) -> dict[str, Any] | None:
+        row = self._index.execute(
+            "SELECT thread_id, task_id, assistant_id, assistant_version, frame_id, continuation_id "
+            "FROM parked_threads WHERE thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "thread_id": row[0],
+            "task_id": row[1],
+            "assistant_id": row[2],
+            "assistant_version": row[3],
+            "frame_id": row[4],
+            "continuation_id": row[5],
+        }
+
+    def clear_parked(self, thread_id: str) -> None:
+        with self._index:
+            self._index.execute("DELETE FROM parked_threads WHERE thread_id = ?", (thread_id,))
+
+    def delete_assistant(self, assistant_id: str) -> list[str] | None:
+        purged = self.assistants.delete(assistant_id, checkpoints_db=self.state_dir / "checkpoints.sqlite")
+        if purged is None:
+            return None
+        if purged and self._index is not None:
+            placeholders = ",".join("?" for _ in purged)
+            with self._index:
+                self._index.execute(f"DELETE FROM parked_threads WHERE thread_id IN ({placeholders})", purged)
+        return purged
+
 
 class GraphExecutor(AgentExecutor):
     def __init__(self, runtime: Runtime, behaviors: dict[str, Behavior] | None = None):
@@ -352,7 +459,13 @@ class GraphExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         task_id, context_id = context.task_id, context.context_id
         updater = TaskUpdater(event_queue, task_id, context_id)
-        if not context.current_task:
+        existing_task = context.current_task
+        if not existing_task and getattr(context, "call_context", None) is not None:
+            try:
+                existing_task = await self.runtime.task_store.get(task_id, context.call_context)
+            except Exception:
+                existing_task = None
+        if not existing_task:
             await event_queue.enqueue_event(
                 Task(
                     id=task_id,
@@ -372,7 +485,34 @@ class GraphExecutor(AgentExecutor):
             await updater.reject(updater.new_agent_message([Part(text=ext_error)]))
             return
         artifact_metadata = {RE_EXTENSION_URI: ext} if ext is not None else None
-        skill = skill_for(context)
+
+        route_aid = _CURRENT_ASSISTANT_ID.get()
+        ext_aid_raw = (ext or {}).get("dispatch", {}).get("assistantId") if isinstance((ext or {}).get("dispatch"), dict) else None
+        ext_aid = ext_aid_raw.strip() if isinstance(ext_aid_raw, str) and ext_aid_raw.strip() else None
+        if route_aid and ext_aid and route_aid != ext_aid:
+            await updater.reject(
+                updater.new_agent_message([Part(text=f"Assistant mismatch: route {route_aid!r} vs dispatch {ext_aid!r}.")])
+            )
+            return
+        target_aid = route_aid or ext_aid
+        thread_id = thread_id_for(context)
+        assistant: AssistantRecord | None = None
+        if target_aid is not None:
+            pinned_version = self.runtime.assistants.thread_version(target_aid, thread_id)
+            assistant = self.runtime.assistants.get(target_aid, version=pinned_version)
+            if assistant is None:
+                await updater.reject(
+                    updater.new_agent_message([Part(text=f"Assistant {target_aid!r} not found or deleted.")])
+                )
+                return
+            frame_id = ((ext or {}).get("frame") or {}).get("assetId") if isinstance((ext or {}).get("frame"), dict) else None
+            if assistant.frame_id and frame_id and assistant.frame_id != frame_id:
+                await updater.reject(
+                    updater.new_agent_message([Part(text=f"Assistant {target_aid!r} is scoped to frame {assistant.frame_id!r}, not {frame_id!r}.")])
+                )
+                return
+
+        skill = skill_for(context) or (assistant.behavior_id if assistant is not None else None)
         behavior = None
         if skill:
             behavior = self.behaviors.get(skill)
@@ -383,6 +523,7 @@ class GraphExecutor(AgentExecutor):
             elif skill not in _DEFAULT_SKILLS:
                 await updater.reject(updater.new_agent_message([Part(text=f"Unknown skill {skill}.")]))
                 return
+
         dispatch_id = dispatch_id_for(context)
         if dispatch_id:
             holder = self.runtime.claim_dispatch(dispatch_id, task_id)
@@ -392,36 +533,149 @@ class GraphExecutor(AgentExecutor):
                     updater.new_agent_message([Part(text=f"Duplicate dispatch {dispatch_id}: task {holder}.")])
                 )
                 return
+
+        frame = ext.get("frame") if isinstance((ext or {}).get("frame"), dict) else None
+        cont = frame.get("continuation") if isinstance(frame, dict) and isinstance(frame.get("continuation"), dict) else {}
+        resume_payload = cont.get("resume") if "resume" in cont else None
+
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = None
+        if hasattr(self.runtime.graph, "aget_state"):
+            try:
+                snapshot = await self.runtime.graph.aget_state(config)
+            except Exception:
+                snapshot = None
+        snapshot_interrupts = getattr(snapshot, "interrupts", None)
+        is_parked = (isinstance(snapshot_interrupts, (tuple, list)) and len(snapshot_interrupts) > 0) or (
+            self.runtime.get_parked(thread_id) is not None
+        )
+
+        if resume_payload is not None:
+            if not is_parked:
+                await updater.reject(
+                    updater.new_agent_message([Part(text="Thread is not parked for lifecycle resume.")])
+                )
+                return
+            parked_meta = self.runtime.get_parked(thread_id)
+            if parked_meta is not None:
+                if parked_meta.get("frame_id") and isinstance(frame, dict) and frame.get("assetId") != parked_meta["frame_id"]:
+                    await updater.reject(
+                        updater.new_agent_message([Part(text="Lifecycle resume frame mismatch.")])
+                    )
+                    return
+                if parked_meta.get("continuation_id") and cont.get("continuationId") != parked_meta["continuation_id"]:
+                    await updater.reject(
+                        updater.new_agent_message([Part(text="Lifecycle resume continuation mismatch.")])
+                    )
+                    return
+            invoke_input: Any = Command(resume=resume_payload)
+        else:
+            if is_parked:
+                await updater.reject(
+                    updater.new_agent_message([Part(text="Thread is parked; lifecycle continuation resume is required.")])
+                )
+                return
+            state: dict[str, Any] = {"prompt": context.get_user_input()}
+            if assistant is not None:
+                self.runtime.assistants.bind_thread(assistant.assistant_id, thread_id, assistant.version)
+                state["assistant_id"] = assistant.assistant_id
+                state["assistant_version"] = assistant.version
+                if assistant.model and assistant.model != UNIVERSE_MODEL:
+                    state["model"] = assistant.model
+                if assistant.system_prompt and behavior is None:
+                    state["system"] = assistant.system_prompt
+            if behavior is not None:
+                if assistant is not None and assistant.system_prompt:
+                    state["system"] = f"{behavior.system_prompt()}\n\n{assistant.system_prompt}"
+                else:
+                    state["system"] = behavior.system_prompt()
+            park_flag = bool(cont.get("park")) or bool(
+                isinstance((ext or {}).get("dispatch"), dict) and ext["dispatch"].get("park")
+            )
+            if park_flag:
+                state["park_requested"] = True
+                park_reason = cont.get("parkReason") or (ext.get("dispatch") or {}).get("parkReason")
+                if isinstance(park_reason, str) and park_reason.strip():
+                    state["park_reason"] = park_reason.strip()
+            invoke_input = state
+
         await updater.start_work()
-        state = {"prompt": context.get_user_input()}
-        if behavior is not None:
-            state["system"] = behavior.system_prompt()
         try:
             result = await asyncio.wait_for(
-                self.runtime.graph.ainvoke(
-                    state,
-                    {"configurable": {"thread_id": thread_id_for(context)}},
-                ),
+                self.runtime.graph.ainvoke(invoke_input, config),
                 timeout=float(os.getenv("MODEL_TIMEOUT_SECONDS", "120")),
             )
-            await updater.add_artifact([Part(text=result["response"])], name="response", metadata=artifact_metadata)
+            after_snapshot = None
+            if hasattr(self.runtime.graph, "aget_state"):
+                try:
+                    after_snapshot = await self.runtime.graph.aget_state(config)
+                except Exception:
+                    after_snapshot = None
+            after_interrupts = getattr(after_snapshot, "interrupts", None)
+            interrupted = (isinstance(result, dict) and "__interrupt__" in result) or (
+                isinstance(after_interrupts, (tuple, list)) and len(after_interrupts) > 0
+            )
+            if interrupted:
+                self.runtime.record_parked(
+                    thread_id,
+                    task_id,
+                    assistant_id=assistant.assistant_id if assistant else None,
+                    assistant_version=assistant.version if assistant else None,
+                    frame_id=frame.get("assetId") if isinstance(frame, dict) else None,
+                    continuation_id=cont.get("continuationId") if isinstance(cont, dict) else None,
+                )
+                draft_text = result.get("response", "") if isinstance(result, dict) else ""
+                if draft_text:
+                    await updater.add_artifact([Part(text=draft_text)], name="response", metadata=artifact_metadata)
+                raw_intr = (result.get("__interrupt__") if isinstance(result, dict) else None) or after_interrupts or []
+                intr_value = getattr(raw_intr[0], "value", raw_intr[0]) if raw_intr else {"reason": "human_review_required"}
+                if frame is not None:
+                    park_payload = {
+                        "outcome": "park",
+                        "return": {
+                            "response": draft_text,
+                            "interrupt": intr_value,
+                        },
+                        "values": {},
+                        "echo": build_return_echo(frame),
+                    }
+                    await updater.add_artifact(
+                        [data_part(park_payload)],
+                        name="return",
+                        metadata=artifact_metadata,
+                    )
+                await updater.requires_input(
+                    updater.new_agent_message([Part(text="Step parked awaiting lifecycle resume.")])
+                )
+                return
+
+            self.runtime.clear_parked(thread_id)
+            reply_text = result["response"]
+            await updater.add_artifact([Part(text=reply_text)], name="response", metadata=artifact_metadata)
             completion = None
             if behavior is not None:
-                completion = {"behaviorId": behavior.behavior_id, **behavior.parse_completion(result["response"])}
+                completion = {"behaviorId": behavior.behavior_id, **behavior.parse_completion(reply_text)}
                 await updater.add_artifact(
                     [Part(text=json.dumps(completion, sort_keys=True))],
                     name="completion",
                     metadata=artifact_metadata,
                 )
-            if ext is not None and isinstance(ext.get("frame"), dict):
-                return_body = {"response": result["response"]}
+            if frame is not None:
+                return_body: dict[str, Any] = {"response": reply_text}
                 if completion is not None:
                     return_body["completion"] = completion
+                if isinstance(result, dict) and result.get("resume_decision") is not None:
+                    return_body["resume"] = result["resume_decision"]
+                if assistant is not None:
+                    return_body["assistant"] = {
+                        "assistantId": assistant.assistant_id,
+                        "version": assistant.version,
+                    }
                 return_payload = {
                     "outcome": "return",
                     "return": return_body,
                     "values": completion["fields"] if completion is not None else {},
-                    "echo": build_return_echo(ext["frame"]),
+                    "echo": build_return_echo(frame),
                 }
                 await updater.add_artifact(
                     [data_part(return_payload)],
@@ -474,6 +728,46 @@ def build_card(behaviors: dict[str, Behavior]) -> AgentCard:
     )
 
 
+def build_assistant_card(assistant: AssistantRecord, behaviors: dict[str, Behavior]) -> AgentCard:
+    skills: list[AgentSkill]
+    if assistant.behavior_id and assistant.behavior_id in behaviors:
+        skills = [behavior_skill(behaviors[assistant.behavior_id])]
+    else:
+        skills = [
+            AgentSkill(
+                id="respond",
+                name=f"Assistant {assistant.assistant_id}",
+                description=f"Scoped assistant {assistant.assistant_id} (v{assistant.version}).",
+                tags=[t for t in (assistant.graph_id, assistant.frame_id) if t],
+            )
+        ]
+    return AgentCard(
+        name=f"Assistant {assistant.assistant_id}",
+        description=f"RealityEngine clone assistant {assistant.assistant_id} (version {assistant.version}).",
+        version=str(assistant.version),
+        supported_interfaces=[
+            AgentInterface(
+                url=f"{_public_url()}/assistants/{assistant.assistant_id}/a2a",
+                protocol_binding="JSONRPC",
+                protocol_version="1.0",
+            )
+        ],
+        capabilities=AgentCapabilities(
+            streaming=True,
+            extensions=[
+                AgentExtension(
+                    uri=RE_EXTENSION_URI,
+                    description="RealityEngine A2A Framework v0.1 (dispatch and frame continuation profiles)",
+                    required=True,
+                )
+            ],
+        ),
+        default_input_modes=["text/plain"],
+        default_output_modes=["text/plain"],
+        skills=skills,
+    )
+
+
 card = build_card({})
 async def health(request):
     return JSONResponse({"status": "ok"})
@@ -485,7 +779,7 @@ async def health(request):
 OUTBOUND_SWITCHES = [
     f"{prefix}_{name}"
     for prefix in ("LANGSMITH", "LANGCHAIN")
-    for name in ("TRACING", "TRACING_V2", "GATEWAY", "GATEWAY_API_KEY")
+    for name in ("TRACING", "TRACING_V2", "GATEWAY", "GATEWAY_API_KEY", "API_KEY", "ENDPOINT")
 ]
 
 
@@ -510,6 +804,7 @@ def create_app(state_dir: str | os.PathLike, behaviors_dir: str | os.PathLike | 
     handler = DefaultRequestHandlerV2(
         agent_executor=GraphExecutor(runtime, behaviors), task_store=runtime.task_store, agent_card=app_card
     )
+    dispatcher = JsonRpcDispatcher(request_handler=handler)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
@@ -519,9 +814,124 @@ def create_app(state_dir: str | os.PathLike, behaviors_dir: str | os.PathLike | 
         finally:
             await runtime.stop()
 
+    def _assistant_payload(rec: AssistantRecord) -> dict[str, Any]:
+        doc = rec.to_dict()
+        doc["cardUrl"] = f"{_public_url()}/assistants/{rec.assistant_id}/.well-known/agent-card.json"
+        doc["a2aUrl"] = f"{_public_url()}/assistants/{rec.assistant_id}/a2a"
+        return doc
+
+    async def create_assistant_route(request):
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object required"}, status_code=400)
+        aid = body.get("assistantId")
+        if not isinstance(aid, str) or not aid.strip():
+            return JSONResponse({"error": "assistantId is required"}, status_code=400)
+        try:
+            rec = runtime.assistants.create(
+                aid,
+                graph_id=str(body.get("graphId") or "default"),
+                frame_id=body.get("frameId"),
+                capability_scope=body.get("capabilityScope") or (),
+                tools=body.get("tools") or (),
+                model=body.get("model"),
+                behavior_id=body.get("behaviorId"),
+                system_prompt=body.get("systemPrompt"),
+                metadata=body.get("metadata") or {},
+            )
+        except ValueError as exc:
+            status = 409 if "already exists" in str(exc) else 400
+            return JSONResponse({"error": str(exc)}, status_code=status)
+        return JSONResponse(_assistant_payload(rec), status_code=201)
+
+    async def list_assistants_route(request):
+        frame_id = request.query_params.get("frameId")
+        items = [_assistant_payload(r) for r in runtime.assistants.list_active(frame_id=frame_id)]
+        return JSONResponse({"assistants": items})
+
+    async def get_assistant_route(request):
+        aid = request.path_params["assistant_id"]
+        ver_param = request.query_params.get("version")
+        version = None
+        if ver_param is not None:
+            try:
+                version = int(ver_param)
+            except ValueError:
+                return JSONResponse({"error": "Invalid version"}, status_code=400)
+        rec = runtime.assistants.get(aid, version=version)
+        if rec is None:
+            return JSONResponse({"error": f"Assistant {aid!r} not found"}, status_code=404)
+        return JSONResponse(_assistant_payload(rec))
+
+    async def update_assistant_route(request):
+        aid = request.path_params["assistant_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object required"}, status_code=400)
+        key_map = {
+            "graphId": "graph_id",
+            "frameId": "frame_id",
+            "capabilityScope": "capability_scope",
+            "tools": "tools",
+            "model": "model",
+            "behaviorId": "behavior_id",
+            "systemPrompt": "system_prompt",
+            "metadata": "metadata",
+        }
+        changes = {py_key: body[json_key] for json_key, py_key in key_map.items() if json_key in body}
+        try:
+            rec = runtime.assistants.update(aid, **changes)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        if rec is None:
+            return JSONResponse({"error": f"Assistant {aid!r} not found"}, status_code=404)
+        return JSONResponse(_assistant_payload(rec))
+
+    async def delete_assistant_route(request):
+        aid = request.path_params["assistant_id"]
+        purged = runtime.delete_assistant(aid)
+        if purged is None:
+            return JSONResponse({"error": f"Assistant {aid!r} not found"}, status_code=404)
+        return JSONResponse({"deleted": True, "assistantId": aid, "purgedThreads": purged})
+
+    async def assistant_card_route(request):
+        aid = request.path_params["assistant_id"]
+        rec = runtime.assistants.get(aid)
+        if rec is None:
+            return JSONResponse({"error": f"Assistant {aid!r} not found"}, status_code=404)
+        return JSONResponse(MessageToDict(build_assistant_card(rec, behaviors)))
+
+    async def assistant_a2a_route(request):
+        aid = request.path_params["assistant_id"]
+        rec = runtime.assistants.get(aid)
+        if rec is None:
+            rpc_id = None
+            try:
+                payload = json.loads(await request.body())
+                if isinstance(payload, dict):
+                    rpc_id = payload.get("id")
+            except Exception:
+                pass
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32001, "message": f"Assistant {aid!r} not found or deleted"}},
+                status_code=404,
+            )
+        token = _CURRENT_ASSISTANT_ID.set(aid)
+        try:
+            return await dispatcher.handle_requests(request)
+        finally:
+            _CURRENT_ASSISTANT_ID.reset(token)
+
     class ReA2AExtensionMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
-            if request.method != "POST" or request.url.path.rstrip("/") != "/a2a":
+            path = request.url.path.rstrip("/")
+            if request.method != "POST" or (path != "/a2a" and not path.endswith("/a2a")):
                 return await call_next(request)
             raw_header = request.headers.get("a2a-extensions", "")
             requested = [item.strip() for item in raw_header.split(",") if item.strip()]
@@ -546,6 +956,13 @@ def create_app(state_dir: str | os.PathLike, behaviors_dir: str | os.PathLike | 
     application = Starlette(
         routes=[
             Route("/healthz", health),
+            Route("/assistants", create_assistant_route, methods=["POST"]),
+            Route("/assistants", list_assistants_route, methods=["GET"]),
+            Route("/assistants/{assistant_id}", get_assistant_route, methods=["GET"]),
+            Route("/assistants/{assistant_id}", update_assistant_route, methods=["PATCH", "PUT"]),
+            Route("/assistants/{assistant_id}", delete_assistant_route, methods=["DELETE"]),
+            Route("/assistants/{assistant_id}/.well-known/agent-card.json", assistant_card_route, methods=["GET"]),
+            Route("/assistants/{assistant_id}/a2a", assistant_a2a_route, methods=["POST"]),
             *create_agent_card_routes(app_card),
             *create_jsonrpc_routes(handler, "/a2a"),
         ],
