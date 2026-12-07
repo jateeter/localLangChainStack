@@ -1,3 +1,6 @@
+import copy
+import json
+import pathlib
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -28,15 +31,18 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         await self.stop()
         self.state.cleanup()
 
-    async def send(self, parts, metadata=None, context_id=None, **configuration):
+    async def send(self, parts, metadata=None, context_id=None, extensions=None, **configuration):
         message = {"messageId": "test", "role": "ROLE_USER", "parts": parts}
         if metadata is not None:
             message["metadata"] = metadata
         if context_id is not None:
             message["contextId"] = context_id
+        headers = {"A2A-Version": "1.0"}
+        if extensions is not None:
+            headers["A2A-Extensions"] = extensions
         return await self.client.post(
             "/a2a",
-            headers={"A2A-Version": "1.0"},
+            headers=headers,
             json={
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -58,6 +64,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def test_card_and_completed_task(self):
         card = (await self.client.get("/.well-known/agent-card.json")).json()
         self.assertEqual(card["supportedInterfaces"][0]["protocolVersion"], "1.0")
+        exts = (card.get("capabilities") or {}).get("extensions") or []
+        self.assertTrue(any(e.get("uri") == EXT and e.get("required") is True for e in exts))
         with self.stub_graph(return_value={"response": "answer"}) as invoke:
             response = await self.send([{"text": "question"}], context_id="ctx-1")
         task = response.json()["result"]["task"]
@@ -140,6 +148,100 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with self.stub_graph(return_value={"response": "x"}) as invoke:
             again = (await self.send([{"text": "q"}], metadata=metadata)).json()["result"]["task"]
         self.assertEqual(again["status"]["state"], "TASK_STATE_REJECTED")
+        invoke.assert_not_awaited()
+
+    async def test_extension_header_echo_and_frame_return_verbatim(self):
+        golden_candidates = (
+            pathlib.Path("/conformance_a2a/vectors/golden/V-X1-X7-frame-continuation.json"),
+            pathlib.Path(__file__).resolve().parent.parent / "RealityEngine_CI" / "conformance" / "a2a" / "vectors" / "golden" / "V-X1-X7-frame-continuation.json",
+        )
+        golden_path = next((p for p in golden_candidates if p.is_file()), None)
+        if golden_path is not None:
+            ext = json.loads(golden_path.read_text(encoding="utf-8"))["extension"]
+        else:
+            ext = {
+                "profile": ["dispatch", "frame"],
+                "dispatch": {"instanceUuid": "inst-1", "dispatchId": "disp-1", "skill": "re.reply"},
+                "context": {"scope": "continuation", "contextId": "re:ctx:cont:asset-99:k2"},
+                "frame": {
+                    "assetId": "asset-99",
+                    "documents": [{"uri": "https://assets.local.test/pods/r.ttl", "revision": "rev-3", "sha256": "a" * 64}],
+                    "continuation": {"continuationId": "k2", "generation": 3, "resumableBy": ["reviewer"]},
+                },
+            }
+
+        with self.stub_graph(return_value={"response": "step reviewed"}) as invoke:
+            response = await self.send(
+                [{"text": "review"}],
+                metadata={EXT: ext},
+                context_id=ext["context"]["contextId"],
+                extensions=EXT,
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("a2a-extensions"), EXT)
+        task = response.json()["result"]["task"]
+        self.assertEqual(task["status"]["state"], "TASK_STATE_COMPLETED")
+        artifacts = {a["name"]: a for a in task["artifacts"]}
+        self.assertEqual(set(artifacts), {"response", "return"})
+        for art in artifacts.values():
+            returned_ext = art["metadata"][EXT]
+            self.assertEqual(app.jcs_dumps(returned_ext), app.jcs_dumps(ext))
+        ret_data = artifacts["return"]["parts"][0]["data"]
+        self.assertEqual(ret_data["outcome"], "return")
+        self.assertEqual(ret_data["echo"]["assetId"], ext["frame"]["assetId"])
+        self.assertEqual(ret_data["echo"]["continuationId"], ext["frame"]["continuation"]["continuationId"])
+        self.assertEqual(int(ret_data["echo"]["generation"]), ext["frame"]["continuation"]["generation"])
+        self.assertEqual(len(ret_data["echo"]["documents"]), len(ext["frame"]["documents"]))
+        invoke.assert_awaited_once()
+
+    async def test_extension_negative_checks_fail_closed(self):
+        with self.stub_graph(return_value={"response": "never"}) as invoke:
+            bad_hdr = await self.send(
+                [{"text": "q"}],
+                extensions="https://github.com/jateeter/RealityEngine_CI/blob/re-a2a-v0.0/docs/A2A_FRAMEWORK_SPEC.md",
+            )
+            self.assertEqual(bad_hdr.status_code, 400)
+            self.assertIn("error", bad_hdr.json())
+
+            bad_uri = await self.send(
+                [{"text": "q"}],
+                metadata={"https://github.com/jateeter/RealityEngine_CI/blob/re-a2a-v0.0/docs/A2A_FRAMEWORK_SPEC.md": {}},
+            )
+            self.assertEqual(bad_uri.json()["result"]["task"]["status"]["state"], "TASK_STATE_REJECTED")
+
+            base_ext = {
+                "profile": ["dispatch", "frame"],
+                "dispatch": {"dispatchId": "d-neg", "principal": "reviewer"},
+                "context": {"scope": "continuation", "contextId": "re:ctx:cont:a1:k1"},
+                "frame": {
+                    "assetId": "a1",
+                    "documents": [{"uri": "https://assets.local.test/pods/doc.ttl", "revision": "r1", "sha256": "b" * 64}],
+                    "continuation": {"continuationId": "k1", "generation": 1, "resumableBy": ["reviewer"]},
+                },
+            }
+
+            tok_ext = copy.deepcopy(base_ext)
+            tok_ext["frame"]["capabilityToken"] = "secret-bearer"
+            t_tok = (await self.send([{"text": "q"}], metadata={EXT: tok_ext})).json()["result"]["task"]
+            self.assertEqual(t_tok["status"]["state"], "TASK_STATE_REJECTED")
+            self.assertIn("token_in_extension_forbidden", t_tok["status"]["message"]["parts"][0]["text"])
+
+            pin_ext = copy.deepcopy(base_ext)
+            del pin_ext["frame"]["documents"][0]["sha256"]
+            t_pin = (await self.send([{"text": "q"}], metadata={EXT: pin_ext})).json()["result"]["task"]
+            self.assertEqual(t_pin["status"]["state"], "TASK_STATE_REJECTED")
+
+            gen_ext = copy.deepcopy(base_ext)
+            gen_ext["frame"]["continuation"]["generation"] = -1
+            t_gen = (await self.send([{"text": "q"}], metadata={EXT: gen_ext})).json()["result"]["task"]
+            self.assertEqual(t_gen["status"]["state"], "TASK_STATE_REJECTED")
+
+            prin_ext = copy.deepcopy(base_ext)
+            prin_ext["dispatch"]["principal"] = "agent:untrusted"
+            t_prin = (await self.send([{"text": "q"}], metadata={EXT: prin_ext})).json()["result"]["task"]
+            self.assertEqual(t_prin["status"]["state"], "TASK_STATE_REJECTED")
+            self.assertIn("principal_not_resumable", t_prin["status"]["message"]["parts"][0]["text"])
+
         invoke.assert_not_awaited()
 
 

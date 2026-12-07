@@ -29,7 +29,7 @@ They are LangGraph agents, with LangChain in the flow, served over **A2A v1.0**.
 The masters are in RealityEngine_CI. Follow them, not this file, when they differ:
 
 - **The plan and decisions:** `RealityEngine_CI/docs/OWASP_ACS_ROADMAP.md` § A2A, decisions A9–A14 and tasks K1–K14.
-- **The A2A framework specification** (K1) and **the RealityEngine A2A extension for continuations and asset references** (K3): being written. Until they exist, this stack claims no extension (#6).
+- **The A2A framework specification** (K1, `re-a2a-v0.1`) and **the RealityEngine A2A extension** (K3): frozen in `RealityEngine_CI/docs/A2A_FRAMEWORK_SPEC.md`. `app.py` declares `RE_EXTENSION_URI` (`required: true`) in the Agent Card, validates/echoes `A2A-Extensions`, and carries the extension object verbatim under RFC 8785 JCS across returned task artifacts (#6).
 - **Continuations:** `RealityEngine_CI/docs/CONTINUATIONS_APPROVAL_CHAIN.md`, and localAssetStorageStack's lifecycle API.
 - **Transport:** `RealityEngine_CI/docs/TRANSPORT_SECURITY.md` and `config/transport-profile.json`.
 - **Model:** `RealityEngine_CI/docs/OLLAMA_INTEGRATION.md`.
