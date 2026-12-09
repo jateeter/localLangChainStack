@@ -22,6 +22,10 @@ from a2a.types.a2a_pb2 import (
     AgentExtension,
     AgentInterface,
     AgentSkill,
+    MutualTlsSecurityScheme,
+    SecurityScheme,
+    SecurityRequirement,
+    StringList,
     Part,
     Task,
     TaskState,
@@ -751,9 +755,22 @@ def behavior_skill(b: Behavior) -> AgentSkill:
     return AgentSkill(id=b.behavior_id, name=b.display_name, description=description, tags=tags)
 
 
+def card_security() -> dict:
+    """Declare the mTLS actually enforced by the lane listener, including per-assistant cards."""
+    if not lane_tls.enabled():
+        return {}
+    return {
+        "security_schemes": {"re-mtls": SecurityScheme(
+            mtls_security_scheme=MutualTlsSecurityScheme(description="TLS 1.3 client certificate from the configured install CA required.")
+        )},
+        "security_requirements": [SecurityRequirement(schemes={"re-mtls": StringList(list=[])})],
+    }
+
+
 def build_card(behaviors: dict[str, Behavior]) -> AgentCard:
     """The Agent Card: the generic `respond` skill, and one skill per loaded behavior."""
     return AgentCard(
+        **card_security(),
         name="Local LangGraph Agent",
         description="A local LangGraph agent backed by an Ollama chat model.",
         version="0.1.0",
@@ -791,6 +808,7 @@ def build_assistant_card(assistant: AssistantRecord, behaviors: dict[str, Behavi
             )
         ]
     return AgentCard(
+        **card_security(),
         name=f"Assistant {assistant.assistant_id}",
         description=f"RealityEngine clone assistant {assistant.assistant_id} (version {assistant.version}).",
         version=str(assistant.version),
