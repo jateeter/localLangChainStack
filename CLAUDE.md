@@ -74,3 +74,5 @@ A local green says this checkout's tests pass. Integrated verification (the `acs
 ## Standing rules
 
 The standing rules are in `../RealityEngine_CI/docs/ENGINEERING_CONTRACT.md`, which is authoritative. They are not listed or summarised here, so this file never falls behind the contract. Read it before changing anything here.
+
+Agent Cards on the TLS lane declare the SDK v1.0 mutual-TLS security scheme and requirement at both service and per-assistant endpoints, matching actual handshake enforcement. `test_lane_tls.py` checks discovery metadata; live probes remain necessary to qualify transport.

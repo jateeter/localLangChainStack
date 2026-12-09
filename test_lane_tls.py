@@ -62,6 +62,18 @@ class LaneTlsUnitTests(unittest.TestCase):
         self.assertTrue(card.supported_interfaces[0].url.startswith("https://"))
         self.assertTrue(card.supported_interfaces[0].url.endswith("/a2a"))
 
+    def test_tls_card_declares_required_mtls_and_plain_card_does_not(self):
+        with patch.dict(os.environ, {"RE_TLS_CERT": "/tmp/metadata-only.pem"}, clear=False):
+            card = app.build_card({})
+            self.assertTrue(card.security_schemes["re-mtls"].HasField("mtls_security_scheme"))
+            self.assertIn("re-mtls", card.security_requirements[0].schemes)
+            from types import SimpleNamespace
+            assistant = SimpleNamespace(assistant_id="energy-advisory", version=1, behavior_id=None, graph_id="respond", frame_id=None)
+            scoped = app.build_assistant_card(assistant, {})
+            self.assertIn("re-mtls", scoped.security_schemes)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(app.build_card({}).security_schemes)
+
 
 if __name__ == "__main__":
     unittest.main()
