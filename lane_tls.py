@@ -37,8 +37,13 @@ def enabled() -> bool:
 
 def material() -> dict[str, str | None]:
     """Validate and return RE_TLS_CERT, RE_TLS_KEY, RE_TLS_CA, and RE_TLS_CRL paths."""
-    found = {name: os.environ.get(name, "") for name in ("RE_TLS_CERT", "RE_TLS_KEY", "RE_TLS_CA")}
-    missing = [name for name, val in found.items() if not val or not os.path.isfile(val)]
+    found = {
+        name: os.environ.get(name, "")
+        for name in ("RE_TLS_CERT", "RE_TLS_KEY", "RE_TLS_CA")
+    }
+    missing = [
+        name for name, val in found.items() if not val or not os.path.isfile(val)
+    ]
     if missing:
         raise LaneTlsError(
             "RE_TLS_CERT is set but " + ", ".join(missing) + " is unset or not a file; "
@@ -55,6 +60,13 @@ def material() -> dict[str, str | None]:
     }
 
 
+# The TLS 1.3 signature schemes this endpoint offers and accepts, in order: the
+# localAssetStorageStack lifecycle library's transport-profile/signature-algorithms
+# entry (owner, 2026-12-14: no endpoint offers its TLS library's default).
+# RealityEngine_CI scripts/check-transport-signatures.py holds it to the entry.
+PROFILE_SIGALGS = "ECDSA+SHA256:ECDSA+SHA384:ECDSA+SHA512:ed25519:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:RSA+SHA256:RSA+SHA384:RSA+SHA512"
+
+
 def groups_for(openssl_version: tuple[int, ...]) -> tuple[str, ...]:
     """Return key exchange groups permitted by the profile for the linked OpenSSL."""
     if tuple(openssl_version[:2]) >= (3, 5):
@@ -65,13 +77,24 @@ def groups_for(openssl_version: tuple[int, ...]) -> tuple[str, ...]:
 def _apply_profile(ctx: ssl.SSLContext) -> ssl.SSLContext:
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-    if not (hasattr(ctx, "set_ciphersuites") and hasattr(ctx, "set_groups")):
+    if not all(
+        hasattr(ctx, a)
+        for a in (
+            "set_ciphersuites",
+            "set_groups",
+            "set_server_sigalgs",
+            "set_client_sigalgs",
+        )
+    ):
         raise LaneTlsError(
-            "this Python cannot set TLS 1.3 cipher suites and groups "
-            "(SSLContext.set_ciphersuites / set_groups need Python 3.15+)"
+            "this Python cannot set TLS 1.3 cipher suites, groups and signature schemes "
+            "(SSLContext.set_ciphersuites / set_groups / set_*_sigalgs need Python 3.15+)"
         )
     ctx.set_ciphersuites(":".join(CIPHER_SUITES))  # type: ignore[attr-defined]
     ctx.set_groups(":".join(groups_for(ssl.OPENSSL_VERSION_INFO)))  # type: ignore[attr-defined]
+    # Both directions: the schemes for the handshake signature and for a client certificate.
+    ctx.set_server_sigalgs(PROFILE_SIGALGS)  # type: ignore[attr-defined]
+    ctx.set_client_sigalgs(PROFILE_SIGALGS)  # type: ignore[attr-defined]
     return ctx
 
 
