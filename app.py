@@ -46,7 +46,8 @@ from starlette.routing import Route
 
 import lane_tls
 from assistants import AssistantRecord, AssistantRegistry
-from behaviors import Behavior, load_behaviors
+from behaviors import Behavior, from_document, load_behaviors
+from derive import DerivationError, corpus_root_from_env, derive_behavior
 from capability import CapabilityClaims, CapabilityError, CapabilityVerifier, verify_frame_alignment
 
 logger = logging.getLogger(__name__)
@@ -568,7 +569,12 @@ class GraphExecutor(AgentExecutor):
         skill = skill_for(context) or (assistant.behavior_id if assistant is not None else None)
         behavior = None
         if skill:
-            behavior = self.behaviors.get(skill)
+            # A clone's assistant runs the behavior derived from the clone's
+            # own machine (derive.py); every other skill is a loaded behavior.
+            if assistant is not None and assistant.behavior_doc is not None and skill == assistant.behavior_id:
+                behavior = from_document(assistant.behavior_doc)
+            else:
+                behavior = self.behaviors.get(skill)
             if behavior is not None:
                 if behavior.refusal:
                     await updater.reject(updater.new_agent_message([Part(text=behavior.refusal)]))
@@ -796,7 +802,9 @@ def build_card(behaviors: dict[str, Behavior]) -> AgentCard:
 
 def build_assistant_card(assistant: AssistantRecord, behaviors: dict[str, Behavior]) -> AgentCard:
     skills: list[AgentSkill]
-    if assistant.behavior_id and assistant.behavior_id in behaviors:
+    if getattr(assistant, "behavior_doc", None) is not None:
+        skills = [behavior_skill(from_document(assistant.behavior_doc))]
+    elif assistant.behavior_id and assistant.behavior_id in behaviors:
         skills = [behavior_skill(behaviors[assistant.behavior_id])]
     else:
         skills = [
@@ -907,6 +915,23 @@ def create_app(
         aid = body.get("assistantId")
         if not isinstance(aid, str) or not aid.strip():
             return JSONResponse({"error": "assistantId is required"}, status_code=400)
+        # A clone's agent (RealityEngine_CI#841): its behavior is derived from
+        # the clone's own machine, as the engine served it, never named.
+        behavior_doc = None
+        behavior_id = body.get("behaviorId")
+        if body.get("machine") is not None:
+            if not isinstance(body["machine"], dict):
+                return JSONResponse({"error": "machine must be an object"}, status_code=400)
+            if behavior_id:
+                return JSONResponse({"error": "give machine or behaviorId, not both"}, status_code=400)
+            try:
+                behavior_doc = derive_behavior(body["machine"], corpus_root=corpus_root_from_env())
+                refusal = from_document(behavior_doc).refusal
+            except (DerivationError, KeyError, ValueError) as exc:
+                return JSONResponse({"error": f"no behavior can be derived from the machine: {exc}"}, status_code=422)
+            if refusal:
+                return JSONResponse({"error": refusal}, status_code=422)
+            behavior_id = behavior_doc["behaviorId"]
         try:
             rec = runtime.assistants.create(
                 aid,
@@ -915,9 +940,10 @@ def create_app(
                 capability_scope=body.get("capabilityScope") or (),
                 tools=body.get("tools") or (),
                 model=body.get("model"),
-                behavior_id=body.get("behaviorId"),
+                behavior_id=behavior_id,
                 system_prompt=body.get("systemPrompt"),
                 metadata=body.get("metadata") or {},
+                behavior_doc=behavior_doc,
             )
         except ValueError as exc:
             status = 409 if "already exists" in str(exc) else 400

@@ -10,10 +10,13 @@ services:
       MODEL_TIMEOUT_SECONDS: ${MODEL_TIMEOUT_SECONDS:-120}
       RE_LANGSTACK_STATE_DIR: /data
       RE_BEHAVIORS_DIR: /behaviors
+      # The corpus a clone's document-workflow binding is derived against (derive.py).
+      RE_MACHINES_ROOT: /RealityEngine_Machines
     volumes:
       - langstack-state:/data
       # Runtime-neutral agent behaviors (*.agent.json), read-only. Empty by default.
       - ${RE_BEHAVIORS_HOST_DIR:-./behaviors}:/behaviors:ro
+      - ${RE_MACHINES_HOST_DIR:-../RealityEngine_Machines}:/RealityEngine_Machines:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:

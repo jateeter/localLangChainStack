@@ -117,13 +117,14 @@ def _parse_document_workflow_binding(raw: object) -> DocumentWorkflowBinding | N
         return None
     if not isinstance(raw, dict):
         raise ValueError("documentWorkflowBinding must be an object")
-    role = str(raw.get("role") or "").strip()
+    # A binding derived from a machine (derive.py) names its mode, not a role.
+    role = str(raw.get("role") or raw.get("mode") or "").strip()
     if not role:
         raise ValueError("documentWorkflowBinding.role is required")
     return DocumentWorkflowBinding(
         role=role,
         stewardship_duties=tuple(str(x) for x in (raw.get("stewardshipDuties") or ()) if str(x).strip()),
-        allowed_tools=tuple(str(x) for x in (raw.get("allowedTools") or ()) if str(x).strip()),
+        allowed_tools=tuple(str(x) for x in (raw.get("allowedTools") or raw.get("allowedOperations") or ()) if str(x).strip()),
         required_scopes=tuple(str(x) for x in (raw.get("requiredScopes") or ()) if str(x).strip()),
         outbox_target=(str(raw["outboxTarget"]).strip() if raw.get("outboxTarget") else None),
         rag_scope=(str(raw["ragScope"]).strip() if raw.get("ragScope") else None),
