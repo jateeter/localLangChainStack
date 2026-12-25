@@ -63,6 +63,9 @@ class AssistantRecord:
     metadata: dict[str, Any]
     created_at: str
     updated_at: str
+    # The behavior derived from the clone's own machine (derive.py), when the
+    # assistant was created from one (RealityEngine_CI#841).
+    behavior_doc: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         doc: dict[str, Any] = {
@@ -84,6 +87,8 @@ class AssistantRecord:
             doc["behaviorId"] = self.behavior_id
         if self.system_prompt is not None:
             doc["systemPrompt"] = self.system_prompt
+        if self.behavior_doc is not None:
+            doc["behavior"] = self.behavior_doc
         return doc
 
 
@@ -125,10 +130,14 @@ class AssistantRegistry:
                     system_prompt TEXT,
                     metadata TEXT NOT NULL,
                     created_at TEXT NOT NULL,
+                    behavior_doc TEXT,
                     PRIMARY KEY (assistant_id, version)
                 )
                 """
             )
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(assistant_versions)").fetchall()}
+            if "behavior_doc" not in cols:
+                self._conn.execute("ALTER TABLE assistant_versions ADD COLUMN behavior_doc TEXT")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS assistant_threads (
@@ -178,6 +187,7 @@ class AssistantRegistry:
             metadata=json.loads(ver["metadata"]),
             created_at=ver["created_at"],
             updated_at=head["updated_at"],
+            behavior_doc=json.loads(ver["behavior_doc"]) if ver["behavior_doc"] else None,
         )
 
     def create(
@@ -192,6 +202,7 @@ class AssistantRegistry:
         behavior_id: str | None = None,
         system_prompt: str | None = None,
         metadata: dict[str, Any] | None = None,
+        behavior_doc: dict[str, Any] | None = None,
     ) -> AssistantRecord:
         aid = (assistant_id or "").strip()
         if not aid:
@@ -217,8 +228,8 @@ class AssistantRegistry:
             )
             conn.execute(
                 "INSERT INTO assistant_versions "
-                "(assistant_id, version, graph_id, frame_id, capability_scope, tools, model, behavior_id, system_prompt, metadata, created_at) "
-                "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(assistant_id, version, graph_id, frame_id, capability_scope, tools, model, behavior_id, system_prompt, metadata, created_at, behavior_doc) "
+                "VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     aid,
                     graph_id,
@@ -230,6 +241,7 @@ class AssistantRegistry:
                     system_prompt,
                     json.dumps(meta, sort_keys=True),
                     now,
+                    json.dumps(behavior_doc, sort_keys=True) if behavior_doc is not None else None,
                 ),
             )
         rec = self.get(aid)
@@ -256,6 +268,7 @@ class AssistantRegistry:
         behavior_id = changes["behavior_id"] if "behavior_id" in changes else current.behavior_id
         system_prompt = changes["system_prompt"] if "system_prompt" in changes else current.system_prompt
         meta = dict(changes.get("metadata", current.metadata))
+        behavior_doc = changes["behavior_doc"] if "behavior_doc" in changes else current.behavior_doc
         _validate_scope_and_metadata(scope_list, meta)
         now = _now_iso()
         with conn:
@@ -265,8 +278,8 @@ class AssistantRegistry:
             )
             conn.execute(
                 "INSERT INTO assistant_versions "
-                "(assistant_id, version, graph_id, frame_id, capability_scope, tools, model, behavior_id, system_prompt, metadata, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(assistant_id, version, graph_id, frame_id, capability_scope, tools, model, behavior_id, system_prompt, metadata, created_at, behavior_doc) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     assistant_id,
                     next_version,
@@ -279,6 +292,7 @@ class AssistantRegistry:
                     system_prompt,
                     json.dumps(meta, sort_keys=True),
                     now,
+                    json.dumps(behavior_doc, sort_keys=True) if behavior_doc is not None else None,
                 ),
             )
         return self.get(assistant_id)

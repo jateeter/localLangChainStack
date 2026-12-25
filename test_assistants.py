@@ -217,5 +217,84 @@ class AssistantRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(refused_ext.json()["result"]["task"]["status"]["state"], "TASK_STATE_REJECTED")
 
 
+def _clone_machine():
+    """A clone as an engine serves it (SURFACE_SPEC "Cloneable machines"): the template's fields, moved regions."""
+    return {
+        "id": "machine-step-template.cpp-1.env-0001-g0",
+        "cloneOf": "machine-step-template",
+        "assetId": "frame-201",
+        "envelopeId": "env-0001-g0",
+        "name": "Step Template",
+        "description": "Checks the step.",
+        "perceptualMapping": {"input": {"offset": 20480, "length": 2}, "output": {"offset": 20496, "length": 1}},
+        "metadata": {
+            "triggerConfig": {"processId": "STX001", "rules": [{"sequenceId": "s1", "description": "Ready: both", "outputMatches": [1]}]},
+            "sensorNormalization": {"evidence_ready": "0.0=none,0.5=some,1.0=all", "review_ready": "0.0=no,1.0=yes"},
+        },
+    }
+
+
+class CloneAssistantTests(unittest.IsolatedAsyncioTestCase):
+    """POST /assistants with the clone's machine: the behavior is derived from it (RealityEngine_CI#841)."""
+
+    async def asyncSetUp(self):
+        self.state = tempfile.TemporaryDirectory()
+        self.app = app.create_app(self.state.name)
+        self.runtime = self.app.state.runtime
+        await self.runtime.start()
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://test")
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        await self.runtime.stop()
+        self.state.cleanup()
+
+    async def test_behavior_derived_from_the_clone(self):
+        created = await self.client.post("/assistants", json={
+            "assistantId": "clone-step-1", "frameId": "frame-201", "capabilityScope": ["frame:read"],
+            "machine": _clone_machine()})
+        self.assertEqual(created.status_code, 201, created.text)
+        doc = created.json()
+        self.assertEqual(doc["behaviorId"], "step-template")
+        self.assertEqual(doc["behavior"]["machine"]["cloneOf"], "machine-step-template")
+        self.assertEqual(doc["behavior"]["agentBinding"]["writeBack"]["region"], {"offset": 20480, "length": 2})
+        card = (await self.client.get("/assistants/clone-step-1/.well-known/agent-card.json")).json()
+        self.assertEqual([s["id"] for s in card["skills"]], ["step-template"])
+
+        model = Mock()
+        model.ainvoke = AsyncMock(return_value=Mock(text="evidence_ready: 0.8 review_ready: 1 rationale: ready"))
+        ext = {
+            "profile": ["dispatch", "frame"],
+            "dispatch": {"dispatchId": "d-clone-1"},
+            "context": {"scope": "frame", "contextId": "re:ctx:frame:frame-201:k0"},
+            "frame": {"assetId": "frame-201", "continuation": {"continuationId": "k0", "generation": 0}},
+        }
+        with patch.object(app, "ChatOllama", return_value=model):
+            r = await self.client.post("/assistants/clone-step-1/a2a", headers={"A2A-Version": "1.0", "A2A-Extensions": EXT}, json={
+                "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+                "params": {"message": {"messageId": "m1", "role": "ROLE_USER", "contextId": "re:ctx:frame:frame-201:k0",
+                                       "parts": [{"text": "step"}], "metadata": {EXT: ext}}, "configuration": {}}})
+        task = r.json()["result"]["task"]
+        self.assertEqual(task["status"]["state"], "TASK_STATE_COMPLETED", r.text)
+        returned = [p["data"] for a in task["artifacts"] if a.get("name") == "return" for p in a["parts"] if "data" in p][0]
+        self.assertEqual(returned["outcome"], "return")
+        self.assertEqual(returned["values"], {"evidence_ready": 0.8, "review_ready": 1.0})
+        self.assertEqual(returned["echo"], {"assetId": "frame-201", "continuationId": "k0", "generation": 0})
+        system = model.ainvoke.call_args.args[0][0].content
+        self.assertIn("input-analyst agent for the RealityEngine machine \"Step Template\"", system)
+
+    async def test_refusals(self):
+        both = await self.client.post("/assistants", json={"assistantId": "c2", "machine": _clone_machine(), "behaviorId": "x"})
+        self.assertEqual(both.status_code, 400)
+        bad = await self.client.post("/assistants", json={"assistantId": "c3", "machine": "nope"})
+        self.assertEqual(bad.status_code, 400)
+        m = _clone_machine()
+        m["metadata"]["documentAssetWorkflow"] = {"familyId": "f", "duties": [], "contractRef": "x"}
+        with patch.dict("os.environ", {"RE_MACHINES_ROOT": ""}):
+            blind = await self.client.post("/assistants", json={"assistantId": "c4", "machine": m})
+        self.assertEqual(blind.status_code, 422)
+        self.assertIn("no corpus", blind.json()["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
