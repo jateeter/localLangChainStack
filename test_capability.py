@@ -262,5 +262,198 @@ class FrameIsolationAndCapabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cb_events[0][1]["tool"], "safe.echo")
 
 
+class JoseHygieneTests(unittest.TestCase):
+    """AAUTH-05 (localLangChainStack#25): JOSE hygiene matching AAUTH-04."""
+
+    def setUp(self):
+        from capability import CapabilityError, CapabilityVerifier, _b64u_encode, validate_public_jwk
+
+        self.CapabilityError = CapabilityError
+        self.CapabilityVerifier = CapabilityVerifier
+        self.validate_public_jwk = validate_public_jwk
+        self.b64u = _b64u_encode
+        self.priv = Ed25519PrivateKey.generate()
+        self.pub_jwk = public_jwk_from_private(self.priv)
+
+    def _raw_jwt(self, header: dict, payload: dict, sig: bytes) -> str:
+        import json
+
+        h_b64 = self.b64u(json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        p_b64 = self.b64u(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+        return f"{h_b64}.{p_b64}.{self.b64u(sig)}"
+
+    def _valid_payload(self) -> dict:
+        now = int(time.time())
+        return {
+            "iss": "urn:realityengine:lifecycle",
+            "aud": "urn:realityengine:lifecycle",
+            "sub": "lifecycle-agent",
+            "frm": "f-jose",
+            "knt": "k-jose",
+            "scope": "frame.read",
+            "iat": now,
+            "exp": now + 600,
+            "jti": "jti-jose-1",
+        }
+
+    def test_emits_ed25519_alg_and_explicit_jwk_fields(self):
+        import json
+        from capability import _b64u_decode_strict
+
+        self.assertEqual(self.pub_jwk["kty"], "OKP")
+        self.assertEqual(self.pub_jwk["crv"], "Ed25519")
+        self.assertEqual(self.pub_jwk["alg"], "Ed25519")
+        self.assertEqual(self.pub_jwk["use"], "sig")
+        self.assertNotIn("d", self.pub_jwk)
+
+        tok = issue_capability(self.priv, frame_id="f-jose", continuation_id="k-jose")
+        header = json.loads(_b64u_decode_strict(tok.split(".")[0]).decode("utf-8"))
+        self.assertEqual(header["alg"], "Ed25519")
+        self.assertEqual(header["typ"], "JWT")
+        self.assertEqual(header["kid"], self.pub_jwk["kid"])
+
+        claims = self.CapabilityVerifier(public_jwks=[self.pub_jwk]).verify(f"Bearer {tok}")
+        self.assertEqual(claims.frame_id, "f-jose")
+
+    def test_rejects_none_hs_and_polymorphic_eddsa_headers(self):
+        import hmac
+        import json
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        verifier = self.CapabilityVerifier(public_jwks=[self.pub_jwk])
+        payload = self._valid_payload()
+
+        # Real Ed25519 signature wrapped in polymorphic EdDSA header MUST be rejected
+        h_b64 = self.b64u(
+            json.dumps({"alg": "EdDSA", "typ": "JWT", "kid": self.pub_jwk["kid"]}, separators=(",", ":")).encode()
+        )
+        p_b64 = self.b64u(json.dumps(payload, separators=(",", ":")).encode())
+        eddsa_tok = f"{h_b64}.{p_b64}.{self.b64u(self.priv.sign(f'{h_b64}.{p_b64}'.encode()))}"
+        with self.assertRaises(self.CapabilityError) as ctx:
+            verifier.verify(f"Bearer {eddsa_tok}")
+        self.assertEqual(ctx.exception.code, "capability_wrong_alg")
+
+        # alg=none (unsigned and signed) MUST be rejected
+        none_unsigned = f"{self.b64u(json.dumps({'alg': 'none', 'typ': 'JWT', 'kid': self.pub_jwk['kid']}).encode())}.{p_b64}."
+        with self.assertRaises(self.CapabilityError):
+            verifier.verify(f"Bearer {none_unsigned}")
+        none_signed = self._raw_jwt({"alg": "none", "typ": "JWT", "kid": self.pub_jwk["kid"]}, payload, b"\x01" * 64)
+        with self.assertRaises(self.CapabilityError) as ctx:
+            verifier.verify(f"Bearer {none_signed}")
+        self.assertEqual(ctx.exception.code, "capability_wrong_alg")
+
+        # Symmetric HS* algorithm confusion (HMAC using raw public key bytes) MUST be rejected
+        raw_pub = self.priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        for hs_alg, digest in (("HS256", "sha256"), ("HS384", "sha384"), ("HS512", "sha512")):
+            hs_h = self.b64u(
+                json.dumps({"alg": hs_alg, "typ": "JWT", "kid": self.pub_jwk["kid"]}, separators=(",", ":")).encode()
+            )
+            mac = hmac.new(raw_pub, f"{hs_h}.{p_b64}".encode(), digest).digest()
+            hs_tok = f"{hs_h}.{p_b64}.{self.b64u(mac)}"
+            with self.assertRaises(self.CapabilityError) as ctx:
+                verifier.verify(f"Bearer {hs_tok}")
+            self.assertEqual(ctx.exception.code, "capability_wrong_alg")
+
+        # Missing alg in header MUST be rejected
+        no_alg_tok = self._raw_jwt({"typ": "JWT", "kid": self.pub_jwk["kid"]}, payload, b"\x02" * 64)
+        with self.assertRaises(self.CapabilityError) as ctx:
+            verifier.verify(f"Bearer {no_alg_tok}")
+        self.assertEqual(ctx.exception.code, "capability_wrong_alg")
+
+        # Truncated signature & non-canonical base64url padding MUST be rejected
+        good_tok = issue_capability(self.priv, frame_id="f-jose", continuation_id="k-jose")
+        h, p, s = good_tok.split(".")
+        with self.assertRaises(self.CapabilityError):
+            verifier.verify(f"Bearer {h}.{p}.{s}=")
+        with self.assertRaises(self.CapabilityError) as ctx:
+            verifier.verify(f"Bearer {h}.{p}.{self.b64u(b'0' * 32)}")
+        self.assertEqual(ctx.exception.code, "capability_invalid_signature")
+
+    def test_rejects_missing_jwk_alg_private_fields_and_kty_crv_mismatch(self):
+        # Missing alg on JWK rejected
+        no_alg = {k: v for k, v in self.pub_jwk.items() if k != "alg"}
+        with self.assertRaises(self.CapabilityError) as ctx:
+            self.CapabilityVerifier(public_jwks=[no_alg])
+        self.assertEqual(ctx.exception.code, "capability_jwk_missing_alg")
+
+        # Unsupported / polymorphic alg on JWK rejected
+        for bad_alg in ("EdDSA", "none", "HS256", "ES256", "RS256"):
+            with self.assertRaises(self.CapabilityError) as ctx:
+                self.CapabilityVerifier(public_jwks=[{**self.pub_jwk, "alg": bad_alg}])
+            self.assertEqual(ctx.exception.code, "capability_wrong_alg")
+
+        # Private key material rejected
+        with self.assertRaises(self.CapabilityError) as ctx:
+            self.CapabilityVerifier(public_jwks=[{**self.pub_jwk, "d": self.b64u(b"\x03" * 32)}])
+        self.assertEqual(ctx.exception.code, "invalid_jwk_private_key")
+
+        # kty-crv mismatches rejected
+        for bad_jwk in (
+            {**self.pub_jwk, "kty": "EC", "crv": "Ed25519"},
+            {**self.pub_jwk, "kty": "OKP", "crv": "P-256"},
+            {**self.pub_jwk, "kty": "OKP", "crv": "Ed448"},
+            {**self.pub_jwk, "kty": "OKP", "crv": "X25519"},
+            {**self.pub_jwk, "kty": "RSA"},
+        ):
+            with self.assertRaises(self.CapabilityError) as ctx:
+                self.CapabilityVerifier(public_jwks=[bad_jwk])
+            self.assertEqual(ctx.exception.code, "capability_jwk_kty_crv_mismatch")
+
+        # Short x key rejected
+        with self.assertRaises(self.CapabilityError) as ctx:
+            self.CapabilityVerifier(public_jwks=[{**self.pub_jwk, "x": self.b64u(b"\x04" * 16)}])
+        self.assertEqual(ctx.exception.code, "invalid_jwk")
+
+    def test_cross_verification_with_lifecycle_both_directions(self):
+        """Bidirectional Node (capabilityIssuer) <-> Python (capability.py) check when sibling checkout + node exist."""
+        import json
+        import os
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        node = shutil.which("node")
+        lifecycle_dir = Path(
+            os.getenv(
+                "RE_LIFECYCLE_SRC_DIR",
+                str(Path(__file__).resolve().parent.parent / "localAssetStorageStack" / "lifecycle" / "src"),
+            )
+        )
+        if not node or not (lifecycle_dir / "identity.js").is_file():
+            self.skipTest(f"sibling lifecycle source or node unavailable ({lifecycle_dir})")
+
+        # 1. Node capabilityIssuer -> Python CapabilityVerifier
+        js_issue = (
+            f"import {{ capabilityIssuer }} from {json.dumps((lifecycle_dir / 'identity.js').as_uri())};"
+            "const ci = capabilityIssuer();"
+            "const token = ci.issue({ frameId: 'f-x1', continuationId: 'k-x1', scopes: ['frame.read', 'pod.read'] });"
+            "process.stdout.write(JSON.stringify({ jwk: ci.jwk, token }));"
+        )
+        out = subprocess.check_output([node, "--input-type=module", "-e", js_issue], text=True)
+        issued = json.loads(out)
+        self.assertEqual(issued["jwk"]["alg"], "Ed25519")
+        claims = self.CapabilityVerifier(public_jwks=[issued["jwk"]]).verify(f"Bearer {issued['token']}")
+        self.assertEqual(claims.frame_id, "f-x1")
+        self.assertEqual(claims.continuation_id, "k-x1")
+        self.assertIn("pod.read", claims.scopes)
+
+        # 2. Python issue_capability -> Node jose.verify + isCapability
+        py_tok = issue_capability(self.priv, frame_id="f-x2", continuation_id="k-x2", scopes=("frame.read",))
+        js_verify = (
+            f"import {{ verify }} from {json.dumps((lifecycle_dir / 'jose.js').as_uri())};"
+            f"import {{ isCapability }} from {json.dumps((lifecycle_dir / 'identity.js').as_uri())};"
+            "const input = JSON.parse(process.env.XVERIFY_PAYLOAD);"
+            "if (!isCapability(input.token)) throw new Error('isCapability=false');"
+            "const res = verify(input.token, input.jwk, { allowedAlgs: ['Ed25519'], requireJwkAlg: true });"
+            "process.stdout.write(JSON.stringify(res));"
+        )
+        env = {**os.environ, "XVERIFY_PAYLOAD": json.dumps({"jwk": self.pub_jwk, "token": py_tok})}
+        ver_out = subprocess.check_output([node, "--input-type=module", "-e", js_verify], text=True, env=env)
+        verified = json.loads(ver_out)
+        self.assertEqual(verified["header"]["alg"], "Ed25519")
+        self.assertEqual(verified["payload"]["frm"], "f-x2")
+        self.assertEqual(verified["payload"]["knt"], "k-x2")
+
+
 if __name__ == "__main__":
     unittest.main()
