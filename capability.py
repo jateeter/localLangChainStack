@@ -1,9 +1,11 @@
-"""EdDSA (Ed25519) step capability verification and frame isolation (#5).
+"""Ed25519 step capability verification and frame isolation (#5, AAUTH-05).
 
-Compatible with localAssetStorageStack's capabilityIssuer (D8 JWT with EdDSA
-header, RFC 7638 OKP/Ed25519 JWK thumbprint `kid`, issuer/audience
-`urn:realityengine:lifecycle`, subject `lifecycle-agent`, frame claim `frm`,
-continuation claim `knt`, `scope`, `iat`, `exp`, and single-use `jti`).
+Compatible with localAssetStorageStack's capabilityIssuer (D8 JWT with
+fully-specified `Ed25519` JWS alg per RFC 9864 / AAuth draft 00, RFC 7638
+OKP/Ed25519 JWK thumbprint `kid`, explicit `alg: "Ed25519"` on every JWK,
+issuer/audience `urn:realityengine:lifecycle`, subject `lifecycle-agent`,
+frame claim `frm`, continuation claim `knt`, `scope`, `iat`, `exp`, and
+single-use `jti`).
 """
 from __future__ import annotations
 
@@ -11,6 +13,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -24,21 +27,62 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 DEFAULT_ISSUER = "urn:realityengine:lifecycle"
 AGENT_PRINCIPAL = "lifecycle-agent"
+ALLOWED_ALG = "Ed25519"
+_B64U_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_PRIVATE_JWK_FIELDS = ("d", "p", "q", "dp", "dq", "qi", "k")
 
 
 def _b64u_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
-def _b64u_decode(text: str) -> bytes:
+def _b64u_decode_strict(text: str) -> bytes:
+    if not isinstance(text, str) or not text or not _B64U_RE.match(text):
+        raise CapabilityError("capability_malformed", 401)
     pad = "=" * (-len(text) % 4)
-    return base64.urlsafe_b64decode(text + pad)
+    try:
+        raw = base64.urlsafe_b64decode(text + pad)
+    except Exception as exc:
+        raise CapabilityError("capability_malformed", 401) from exc
+    if _b64u_encode(raw) != text:
+        raise CapabilityError("capability_malformed", 401)
+    return raw
+
+
+def validate_public_jwk(jwk: Any, *, require_alg: bool = True) -> bytes:
+    """Validate an OKP/Ed25519 public JWK fail-closed and return its 32-byte raw key.
+
+    Rejects private key fields (`d`, etc.), missing `alg` (when `require_alg` is
+    True), unsupported/polymorphic algorithms (`none`, `HS*`, `EdDSA`, etc.),
+    `kty`–`crv` mismatches, and non-canonical or non-32-byte `x`.
+    """
+    if not isinstance(jwk, dict):
+        raise CapabilityError("invalid_jwk", 401)
+    for field in _PRIVATE_JWK_FIELDS:
+        if field in jwk and jwk[field] is not None:
+            raise CapabilityError("invalid_jwk_private_key", 401)
+    jwk_alg = jwk.get("alg")
+    if require_alg and (not isinstance(jwk_alg, str) or not jwk_alg):
+        raise CapabilityError("capability_jwk_missing_alg", 401)
+    if jwk_alg is not None and jwk_alg != ALLOWED_ALG:
+        raise CapabilityError("capability_wrong_alg", 401)
+    if jwk.get("kty") != "OKP" or jwk.get("crv") != "Ed25519":
+        raise CapabilityError("capability_jwk_kty_crv_mismatch", 401)
+    x_val = jwk.get("x")
+    if not isinstance(x_val, str) or not x_val:
+        raise CapabilityError("invalid_jwk", 401)
+    try:
+        raw_x = _b64u_decode_strict(x_val)
+    except CapabilityError as exc:
+        raise CapabilityError("invalid_jwk", 401) from exc
+    if len(raw_x) != 32:
+        raise CapabilityError("invalid_jwk", 401)
+    return raw_x
 
 
 def jwk_thumbprint(jwk: dict[str, Any]) -> str:
     """RFC 7638 SHA-256 thumbprint for an OKP Ed25519 public JWK."""
-    if jwk.get("kty") != "OKP" or jwk.get("crv") != "Ed25519" or not isinstance(jwk.get("x"), str):
-        raise CapabilityError("invalid_jwk", 401)
+    validate_public_jwk(jwk, require_alg=False)
     canon = json.dumps({"crv": "Ed25519", "kty": "OKP", "x": jwk["x"]}, separators=(",", ":"), sort_keys=False)
     return _b64u_encode(hashlib.sha256(canon.encode("utf-8")).digest())
 
@@ -47,7 +91,7 @@ def public_jwk_from_private(private_key: Ed25519PrivateKey) -> dict[str, str]:
     raw_pub = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     jwk = {"kty": "OKP", "crv": "Ed25519", "x": _b64u_encode(raw_pub)}
     jwk["kid"] = jwk_thumbprint(jwk)
-    jwk["alg"] = "EdDSA"
+    jwk["alg"] = ALLOWED_ALG
     jwk["use"] = "sig"
     return jwk
 
@@ -66,11 +110,11 @@ def issue_capability(
     jti: str | None = None,
     kid: str | None = None,
 ) -> str:
-    """Issue a D8-compatible EdDSA capability JWT (primarily for tests)."""
+    """Issue a D8-compatible Ed25519 capability JWT (primarily for tests)."""
     pub_jwk = public_jwk_from_private(private_key)
     resolved_kid = kid or pub_jwk["kid"]
     iat = int(time.time()) if now is None else int(now)
-    header = {"alg": "EdDSA", "typ": "JWT", "kid": resolved_kid}
+    header = {"alg": ALLOWED_ALG, "typ": "JWT", "kid": resolved_kid}
     payload = {
         "iss": issuer,
         "aud": audience if audience is not None else issuer,
@@ -112,7 +156,7 @@ class CapabilityClaims:
 
 
 class CapabilityVerifier:
-    """Verifies D8 EdDSA step capability JWTs and persists spent `jti` replay state."""
+    """Verifies D8 Ed25519 step capability JWTs and persists spent `jti` replay state."""
 
     def __init__(
         self,
@@ -167,13 +211,11 @@ class CapabilityVerifier:
             self.add_jwk(jwk)
 
     def add_jwk(self, jwk: dict[str, Any]) -> None:
+        raw_x = validate_public_jwk(jwk, require_alg=True)
         thumb = jwk_thumbprint(jwk)
         kid = str(jwk.get("kid") or thumb)
-        raw_x = _b64u_decode(jwk["x"])
-        if len(raw_x) != 32:
-            raise CapabilityError("invalid_jwk", 401)
         pub = Ed25519PublicKey.from_public_bytes(raw_x)
-        self._keys[kid] = (jwk, pub)
+        self._keys[kid] = (dict(jwk), pub)
 
     @property
     def enforced(self) -> bool:
@@ -197,19 +239,25 @@ class CapabilityVerifier:
             raise CapabilityError("capability_malformed", 401)
         h_b64, p_b64, s_b64 = parts
         try:
-            header = json.loads(_b64u_decode(h_b64).decode("utf-8"))
-            payload = json.loads(_b64u_decode(p_b64).decode("utf-8"))
-            sig = _b64u_decode(s_b64)
+            header = json.loads(_b64u_decode_strict(h_b64).decode("utf-8"))
+            payload = json.loads(_b64u_decode_strict(p_b64).decode("utf-8"))
+            sig = _b64u_decode_strict(s_b64)
+        except CapabilityError:
+            raise
         except Exception as exc:
             raise CapabilityError("capability_malformed", 401) from exc
         if not isinstance(header, dict) or not isinstance(payload, dict):
             raise CapabilityError("capability_malformed", 401)
-        if header.get("alg") != "EdDSA" or header.get("typ") != "JWT":
+        if header.get("alg") != ALLOWED_ALG or header.get("typ") != "JWT":
             raise CapabilityError("capability_wrong_alg", 401)
+        if len(sig) != 64:
+            raise CapabilityError("capability_invalid_signature", 401)
         kid = header.get("kid")
         if not isinstance(kid, str) or kid not in self._keys:
             raise CapabilityError("capability_unknown_key", 401)
-        _, pub_key = self._keys[kid]
+        jwk, pub_key = self._keys[kid]
+        if jwk.get("alg") != header.get("alg"):
+            raise CapabilityError("capability_wrong_alg", 401)
         try:
             pub_key.verify(sig, f"{h_b64}.{p_b64}".encode("ascii"))
         except InvalidSignature as exc:
