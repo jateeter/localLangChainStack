@@ -137,6 +137,37 @@ def _resolve_https_issuer(url: str | None) -> str | None:
     return raw
 
 
+def _normalize_authority(raw: str) -> str | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    target = s if "://" in s else f"https://{s}"
+    return aauth_signing._derive_authority(target)
+
+
+def _build_allowed_authorities(
+    resource_issuer: str | None,
+    accepted_authorities: list[str] | tuple[str, ...] | set[str] | None,
+) -> set[str]:
+    allowed: set[str] = set()
+    if resource_issuer:
+        norm = _normalize_authority(resource_issuer)
+        if norm:
+            allowed.add(norm)
+    raw_env = os.getenv("RE_AAUTH_RESOURCE_AUTHORITIES", "").strip()
+    if raw_env:
+        for part in raw_env.split(","):
+            norm = _normalize_authority(part)
+            if norm:
+                allowed.add(norm)
+    if accepted_authorities:
+        for entry in accepted_authorities:
+            norm = _normalize_authority(entry)
+            if norm:
+                allowed.add(norm)
+    return allowed
+
+
 class AAuthResourceVerifier:
     """AAuth draft 00 resource verifier for `/tools/execute` (AAUTH-14, AAUTH_PROFILE §5.2/§5.5)."""
 
@@ -144,6 +175,7 @@ class AAuthResourceVerifier:
         self,
         *,
         resource_issuer: str | None = None,
+        accepted_authorities: list[str] | tuple[str, ...] | set[str] | None = None,
         trusted_issuers: Mapping[str, list[dict[str, Any]]] | None = None,
         jwks_resolver: Callable[[str, str], Awaitable[list[dict[str, Any]] | None] | list[dict[str, Any]] | None] | None = None,
         signature_window_seconds: int | None = None,
@@ -152,6 +184,7 @@ class AAuthResourceVerifier:
         now_fn=None,
     ) -> None:
         self.resource_issuer = _resolve_https_issuer(resource_issuer)
+        self._allowed_authorities = _build_allowed_authorities(self.resource_issuer, accepted_authorities)
         self._trusted: dict[str, list[dict[str, Any]]] = {
             k.rstrip("/"): list(v) for k, v in (trusted_issuers or {}).items()
         }
@@ -379,6 +412,21 @@ class AAuthResourceVerifier:
                 "invalid_input",
                 "AAuth signed request headers (Signature-Key, Signature-Input, Signature) required",
                 required_input=required,
+            )
+
+        # Bind signed @authority to this resource (RFC 9421 §7.2; AAUTH-14).
+        # Agent tokens carry no `aud`, so @authority is the sole resource binding
+        # preventing cross-resource replay within the signature window.
+        if not self._allowed_authorities:
+            raise AAuthResourceError("invalid_signature", "AAuth resource authority is not configured")
+        try:
+            req_authority = aauth_signing._derive_authority(url)
+        except aauth_signing.AAuthSigningError as exc:
+            raise AAuthResourceError("invalid_signature", exc.detail) from exc
+        if req_authority not in self._allowed_authorities:
+            raise AAuthResourceError(
+                "invalid_signature",
+                f"request @authority {req_authority} does not match this resource",
             )
 
         try:

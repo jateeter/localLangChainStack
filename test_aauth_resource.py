@@ -261,6 +261,25 @@ class AAuthToolsResourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fut_res.status_code, 401)
         self.assertEqual(fut_res.headers.get("signature-error"), "error=clock_skew")
 
+        # 7b. Cross-resource replay (signed for another Host/@authority) -> 401 invalid_signature
+        other_hdrs = aauth_signing.sign_http_request(
+            method="POST",
+            url="https://other.example/tools/execute",
+            headers={"content-type": "application/json"},
+            body=raw,
+            private_key=self.agent_priv,
+            agent_token=tok,
+            created=self.clock[0],
+            nonce="nonce-other-host",
+        )
+        other_res = await self.client.post(
+            "/tools/execute",
+            content=raw,
+            headers={"host": "other.example", "content-type": "application/json", **other_hdrs},
+        )
+        self.assertEqual(other_res.status_code, 401)
+        self.assertEqual(other_res.headers.get("signature-error"), "error=invalid_signature")
+
         # 8. Expired aa-agent+jwt -> 401 expired_jwt
         self.clock[0] += 2000
         exp_hdrs = aauth_signing.sign_http_request(
