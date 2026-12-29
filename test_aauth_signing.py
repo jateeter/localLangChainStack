@@ -284,18 +284,47 @@ class ProfileDefaultsAndKeyCustodyTests(unittest.TestCase):
         self.assertIn('alg="ed25519"', signed["Signature-Input"])
         self.assertIn("nonce=", signed["Signature-Input"])
 
+        # Default window is ±60 s (owner ruling 2026-12-29): 59 s passes, 61 s fails
+        self.assertEqual(aauth_signing.DEFAULT_CLOCK_SKEW_SECONDS, 60)
         verified = aauth_signing.verify_http_request(
             method="GET",
             url="https://resource.example:8443/api/items?frame=f-1&rev=2",
             headers=signed,
             public_jwk=public_jwk_from_private(agent_priv),
-            now=1798483205,
-            window_seconds=30,
+            now=1798483200 + 59,
             require_nonce=True,
             require_alg=True,
         )
         self.assertEqual(verified["params"]["alg"], "ed25519")
         self.assertTrue(verified["params"]["nonce"])
+
+        with self.assertRaises(aauth_signing.AAuthSigningError) as ctx_exp:
+            aauth_signing.verify_http_request(
+                method="GET",
+                url="https://resource.example:8443/api/items?frame=f-1&rev=2",
+                headers=signed,
+                public_jwk=public_jwk_from_private(agent_priv),
+                now=1798483200 + 61,
+            )
+        self.assertEqual(ctx_exp.exception.code, "invalid_signature")
+
+        # Dynamically configurable via RE_AAUTH_SIGNATURE_WINDOW_SECONDS
+        prev = os.environ.get("RE_AAUTH_SIGNATURE_WINDOW_SECONDS")
+        try:
+            os.environ["RE_AAUTH_SIGNATURE_WINDOW_SECONDS"] = "120"
+            verified_wide = aauth_signing.verify_http_request(
+                method="GET",
+                url="https://resource.example:8443/api/items?frame=f-1&rev=2",
+                headers=signed,
+                public_jwk=public_jwk_from_private(agent_priv),
+                now=1798483200 + 90,
+            )
+            self.assertEqual(verified_wide["agent_token"], tok)
+        finally:
+            if prev is None:
+                os.environ.pop("RE_AAUTH_SIGNATURE_WINDOW_SECONDS", None)
+            else:
+                os.environ["RE_AAUTH_SIGNATURE_WINDOW_SECONDS"] = prev
 
         # Tampering query string fails verification
         with self.assertRaises(aauth_signing.AAuthSigningError) as ctx:
@@ -305,7 +334,6 @@ class ProfileDefaultsAndKeyCustodyTests(unittest.TestCase):
                 headers=signed,
                 public_jwk=public_jwk_from_private(agent_priv),
                 now=1798483205,
-                window_seconds=30,
             )
         self.assertEqual(ctx.exception.code, "invalid_signature")
 
@@ -378,17 +406,28 @@ class EnrollmentAndOutboundToolSigningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tok1, tok1_again)
         self.assertEqual(len(seen_requests), 1)
 
-        # Spawn depth-1 clone sub-agent with its own distinct Ed25519 keypair (D4 / AAUTH-08)
+        # Spawn depth-1 clone sub-agent derived strictly from parent sub (D4 / AAUTH-08 / draft 00 §5.2)
         clone_signer = await parent_signer.spawn_sub_agent(
-            clone_agent="aauth:ifrs-steward+clone-01@agents.realityengine.local",
+            discriminator="clone-01",
             ttl=900,
         )
         self.assertEqual(len(seen_requests), 2)
+        self.assertEqual(seen_requests[1]["agent"], "aauth:ifrs-steward+clone-01@agents.realityengine.local")
         self.assertEqual(seen_requests[1]["parent_agent"], tok1)
+        self.assertEqual(clone_signer.agent, "aauth:ifrs-steward+clone-01@agents.realityengine.local")
         self.assertNotEqual(
             jwk_thumbprint(parent_signer.public_jwk),
             jwk_thumbprint(clone_signer.public_jwk),
         )
+
+        # Malformed discriminator or depth-2 spawn refused fail-closed
+        with self.assertRaises(aauth_signing.AAuthSigningError) as bad_disc:
+            await parent_signer.spawn_sub_agent(discriminator="bad+nested")
+        self.assertEqual(bad_disc.exception.code, "invalid_input")
+
+        with self.assertRaises(aauth_signing.AAuthSigningError) as depth2:
+            await clone_signer.spawn_sub_agent(discriminator="clone-02")
+        self.assertEqual(depth2.exception.code, "sub_agent_depth_exceeded")
 
     async def test_enrollment_refuses_mismatched_cnf_key_fail_closed(self) -> None:
         ap_priv = Ed25519PrivateKey.generate()

@@ -58,7 +58,7 @@ AGENT_TOKEN_TYP = "aa-agent+jwt"
 POP_TOKEN_TYP = "aauth-pop+jwt"
 RFC9421_ED25519_ALG = "ed25519"
 DEFAULT_SIGNATURE_LABEL = "sig"
-DEFAULT_CLOCK_SKEW_SECONDS = 30
+DEFAULT_CLOCK_SKEW_SECONDS = 60
 DEFAULT_REFRESH_MARGIN_SECONDS = 60
 POP_TTL_SECONDS = 60
 
@@ -68,6 +68,31 @@ _SF_TOKEN_RE = re.compile(r"^[A-Za-z*][A-Za-z0-9:!#$%&'*+\-.^_`|~/]*$")
 _AGENT_LABEL_SRC = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _AGENT_DOMAIN_RE = re.compile(rf"^{_AGENT_LABEL_SRC}(?:\.{_AGENT_LABEL_SRC})*$")
 _AGENT_LOCAL_RE = re.compile(r"^[A-Za-z0-9._-]+(?:\+[A-Za-z0-9._-]+)?$")
+_DISCRIMINATOR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def configured_signature_window_seconds() -> int:
+    """Return the configured RFC 9421 signature window in seconds (default 60s).
+
+    Reads `RE_AAUTH_SIGNATURE_WINDOW_SECONDS` so the window is dynamically
+    configurable (owner ruling 2026-12-29); fails closed on non-positive values.
+    """
+    raw = os.getenv("RE_AAUTH_SIGNATURE_WINDOW_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_CLOCK_SKEW_SECONDS
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise AAuthSigningError(
+            "invalid_config",
+            f"RE_AAUTH_SIGNATURE_WINDOW_SECONDS must be a positive integer, got {raw!r}",
+        ) from exc
+    if val <= 0:
+        raise AAuthSigningError(
+            "invalid_config",
+            f"RE_AAUTH_SIGNATURE_WINDOW_SECONDS must be positive, got {val}",
+        )
+    return val
 
 
 class AAuthSigningError(ValueError):
@@ -483,7 +508,7 @@ def verify_http_request(
     public_jwk: dict[str, Any],
     label: str = DEFAULT_SIGNATURE_LABEL,
     now: int | None = None,
-    window_seconds: int = DEFAULT_CLOCK_SKEW_SECONDS,
+    window_seconds: int | None = None,
     require_nonce: bool = False,
     require_alg: bool = False,
     require_body_coverage: bool = True,
@@ -544,10 +569,15 @@ def verify_http_request(
     if require_nonce and (not isinstance(nonce, str) or not nonce):
         raise AAuthSigningError("invalid_input", "Signature-Input missing required nonce parameter")
 
+    effective_window = (
+        configured_signature_window_seconds()
+        if window_seconds is None
+        else int(window_seconds)
+    )
     now_ts = int(time.time()) if now is None else int(now)
-    if created > now_ts + int(window_seconds):
+    if created > now_ts + effective_window:
         raise AAuthSigningError("clock_skew", "Signature-Input created timestamp is ahead of verifier clock")
-    if (now_ts - created) > int(window_seconds):
+    if (now_ts - created) > effective_window:
         raise AAuthSigningError("invalid_signature", "Signature-Input created timestamp is outside window")
 
     if body_bytes and ("content-digest" in comp_set or "content-digest" in norm_headers):
@@ -887,13 +917,42 @@ class AgentSigner(httpx.Auth):
     async def spawn_sub_agent(
         self,
         *,
-        clone_agent: str,
+        discriminator: str,
         ttl: int | None = None,
     ) -> "AgentSigner":
-        """Create a depth-1 clone sub-agent signer with its own distinct Ed25519 keypair (D4, AAUTH-08)."""
+        """Create a depth-1 clone sub-agent signer derived from the parent's `sub` (D4, AAUTH-08).
+
+        Derives `aauth:<parent-local>+<discriminator>@<parent-domain>` per AAuth
+        draft 00 §5.2 with its own distinct Ed25519 keypair, refusing depth-2
+        nesting or malformed discriminators fail-closed.
+        """
         if self.enrollment_client is None:
             raise AAuthSigningError("enrollment_required", "spawn_sub_agent requires an enrollment_client")
+        if not isinstance(discriminator, str) or not _DISCRIMINATOR_RE.match(discriminator):
+            raise AAuthSigningError(
+                "invalid_input",
+                f"sub-agent discriminator must match [A-Za-z0-9._-]+: {discriminator!r}",
+            )
         parent_token = await self.ensure_token()
+        assert self._enrolled is not None
+        if self._enrolled.parent_agent is not None:
+            raise AAuthSigningError(
+                "sub_agent_depth_exceeded",
+                "sub-agent depth exceeds maximum of 1",
+            )
+        parent_sub = self._enrolled.sub
+        rest = parent_sub[len("aauth:") :]
+        parent_local, parent_domain = rest.rsplit("@", 1)
+        if "+" in parent_local:
+            raise AAuthSigningError(
+                "sub_agent_depth_exceeded",
+                "parent agent identifier already carries a sub-agent discriminator",
+            )
+        child_local = f"{parent_local}+{discriminator}"
+        if len(child_local) > 255:
+            raise AAuthSigningError("invalid_input", "derived sub-agent local part exceeds 255 characters")
+        clone_agent = f"aauth:{child_local}@{parent_domain}"
+
         child_key = Ed25519PrivateKey.generate()
         child_enrolled = await self.enrollment_client.enroll(
             agent=clone_agent,
