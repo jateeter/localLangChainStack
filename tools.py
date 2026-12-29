@@ -13,8 +13,11 @@ import inspect
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+import httpx
 from langchain_core.callbacks import AsyncCallbackHandler
 
+import lane_tls
+from aauth_signing import AgentSigner
 from assistants import AssistantRecord
 from capability import CapabilityClaims
 
@@ -44,12 +47,42 @@ async def _maybe_await(val: Any) -> Any:
     return val
 
 
+def make_signed_pod_fetcher(
+    agent_signer: AgentSigner,
+    *,
+    client_kwargs: dict[str, Any] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> Callable[..., Awaitable[bytes]]:
+    """Build an async pod-document fetcher signed with RFC 9421 + Signature-Key (AAUTH-10).
+
+    Every outbound GET is authenticated by `agent_signer` (no Bearer token sent).
+    """
+    base_opts = dict(client_kwargs) if client_kwargs is not None else lane_tls.ollama_client_kwargs()
+
+    async def _fetch(uri: str, *, revision: str, **_unused: Any) -> bytes:
+        opts: dict[str, Any] = dict(base_opts)
+        if transport is not None:
+            opts["transport"] = transport
+        opts["auth"] = agent_signer
+        async with httpx.AsyncClient(**opts) as client:
+            resp = await client.get(
+                uri,
+                headers={"X-RE-Pinned-Revision": str(revision)},
+                timeout=30.0,
+            )
+            resp.raise_for_status()
+            return resp.content
+
+    return _fetch
+
+
 async def read_pinned_document(
     uri: str,
     *,
     frame: dict[str, Any],
     capability: CapabilityClaims,
-    pod_fetcher: Callable[..., Any],
+    pod_fetcher: Callable[..., Any] | None = None,
+    agent_signer: AgentSigner | None = None,
 ) -> bytes:
     """Read a pod document strictly at its frame-pinned revision and SHA-256."""
     if not (capability.has_scope("pod.read") or capability.has_scope("frame.read")):
@@ -58,9 +91,15 @@ async def read_pinned_document(
     pinned = next((ref for ref in candidates if isinstance(ref, dict) and ref.get("uri") == uri), None)
     if pinned is None:
         raise PinnedDocumentError(f"Document {uri!r} is not pinned in the active frame")
-    raw = await _maybe_await(
-        pod_fetcher(uri, revision=pinned["revision"], bearer_token=capability.raw_token)
-    )
+    if pod_fetcher is None:
+        if agent_signer is None:
+            raise ValueError("read_pinned_document requires pod_fetcher or agent_signer")
+        fetcher = make_signed_pod_fetcher(agent_signer)
+        raw = await fetcher(uri, revision=pinned["revision"])
+    else:
+        raw = await _maybe_await(
+            pod_fetcher(uri, revision=pinned["revision"], bearer_token=capability.raw_token)
+        )
     data = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
     digest = hashlib.sha256(data).hexdigest()
     if digest != str(pinned["sha256"]).lower():

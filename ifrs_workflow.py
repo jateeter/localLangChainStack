@@ -22,6 +22,7 @@ import httpx
 
 import behaviors
 import lane_tls
+from aauth_signing import AAuthSigningError, AgentSigner
 from app import jcs_dumps
 from capability import CapabilityClaims
 from tools import ToolSpec, read_pinned_document
@@ -254,7 +255,13 @@ class VersionedArtifactOutbox:
 
 
 class ScopedRagClient:
-    """Scoped RAG retrieval client returning verifiable SHA-256 evidence receipts."""
+    """Scoped RAG retrieval client returning verifiable SHA-256 evidence receipts.
+
+    When an `AgentSigner` is provided (or configured via `RE_AAUTH_*`), every
+    outbound `/rag/query` call is signed under RFC 9421 + `Signature-Key` (`jwt`)
+    (AAUTH-10). Setting `RE_AAUTH_REQUIRE_SIGNING=1` fails closed if no signer
+    is configured.
+    """
 
     def __init__(
         self,
@@ -262,10 +269,15 @@ class ScopedRagClient:
         *,
         client_kwargs: dict[str, Any] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        agent_signer: AgentSigner | None = None,
+        require_signing: bool | None = None,
     ) -> None:
         self.base_url = (base_url or os.getenv("LOCAL_AI_URL", "https://localhost:4000")).rstrip("/")
         self.client_kwargs = dict(client_kwargs) if client_kwargs is not None else lane_tls.ollama_client_kwargs()
         self.transport = transport
+        self.agent_signer = agent_signer if agent_signer is not None else AgentSigner.from_env()
+        req_env = os.getenv("RE_AAUTH_REQUIRE_SIGNING", "").strip().lower() in ("1", "true", "on", "yes")
+        self.require_signing = req_env if require_signing is None else bool(require_signing)
 
     async def retrieve(
         self,
@@ -283,11 +295,18 @@ class ScopedRagClient:
         req_scope = (requested_scope or bound_scope).strip()
         if req_scope != bound_scope:
             raise RagScopeError(f"Requested RAG scope {req_scope!r} violates bound scope {bound_scope!r}")
+        if self.require_signing and self.agent_signer is None:
+            raise AAuthSigningError(
+                "signer_required",
+                "RE_AAUTH_REQUIRE_SIGNING is enabled but ScopedRagClient has no AgentSigner",
+            )
 
         query_sha = _sha256_text(query)
         client_opts: dict[str, Any] = dict(self.client_kwargs)
         if self.transport is not None:
             client_opts["transport"] = self.transport
+        if self.agent_signer is not None:
+            client_opts["auth"] = self.agent_signer
         async with httpx.AsyncClient(**client_opts) as client:
             resp = await client.post(
                 f"{self.base_url}/rag/query",
