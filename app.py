@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
 import contextvars
+import hmac
+import inspect
 import json
 import logging
 import math
@@ -45,6 +47,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 import lane_tls
+from aauth_resource import AAuthResourceError, AAuthResourceVerifier
 from assistants import AssistantRecord, AssistantRegistry
 from behaviors import Behavior, from_document, load_behaviors
 from derive import DerivationError, corpus_root_from_env, derive_behavior
@@ -875,6 +878,9 @@ def create_app(
     *,
     capability_keys: list[dict[str, Any]] | None = None,
     require_capability: bool | None = None,
+    aauth_resource: AAuthResourceVerifier | None = None,
+    tool_handlers: dict[str, Any] | None = None,
+    operator_token: str | None = None,
 ) -> Starlette:
     """The service. `behaviors_dir` holds runtime-neutral behaviors (`*.agent.json`,
     RE_BEHAVIORS_DIR); each is a skill on the card and runs when a dispatch names it."""
@@ -882,6 +888,13 @@ def create_app(
     verifier = CapabilityVerifier.from_env(
         public_jwks=capability_keys,
         require_capability=require_capability,
+    )
+    resource_verifier = aauth_resource if aauth_resource is not None else AAuthResourceVerifier.from_env()
+    registered_tools: dict[str, Any] = dict(tool_handlers or {})
+    resolved_operator_token = (
+        operator_token
+        if operator_token is not None
+        else (os.getenv("RE_OPERATOR_TOKEN", "").strip() or os.getenv("ADMIN_TOKEN", "").strip() or None)
     )
     runtime = Runtime(state_dir, capability_verifier=verifier)
     behaviors = load_behaviors(behaviors_dir)
@@ -1146,9 +1159,111 @@ def create_app(
                 if cap_token is not None:
                     _CURRENT_CAPABILITY.reset(cap_token)
 
+    async def aauth_resource_metadata_route(_request):
+        meta = resource_verifier.metadata()
+        if meta is None:
+            return JSONResponse(
+                {"error": "AAuth resource issuer not configured (set RE_AAUTH_RESOURCE_ISSUER)"},
+                status_code=503,
+            )
+        return JSONResponse(meta)
+
+    def _check_operator(request) -> JSONResponse | None:
+        if not resolved_operator_token:
+            return JSONResponse({"error": "operator token not configured"}, status_code=503)
+        auth = request.headers.get("authorization") or ""
+        expected = f"Bearer {resolved_operator_token}"
+        if not hmac.compare_digest(auth, expected):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return None
+
+    async def get_aauth_policy_route(request):
+        denied = _check_operator(request)
+        if denied is not None:
+            return denied
+        return JSONResponse(resource_verifier.get_config())
+
+    async def put_aauth_policy_route(request):
+        denied = _check_operator(request)
+        if denied is not None:
+            return denied
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        try:
+            updated = resource_verifier.set_config(body)
+        except AAuthResourceError as exc:
+            return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+        return JSONResponse(updated)
+
+    async def tools_execute_route(request):
+        """AAUTH-14 (#27): IFRS document-workflow `/tools/execute` resource route.
+
+        Accepts ONLY AAuth RFC 9421 + Signature-Key (`jwt`) signed agents.
+        Unsigned and Bearer-only requests are refused with 401 + Signature-Error
+        + AAuth-Requirement.
+        """
+        raw_body = await request.body()
+        try:
+            agent = await resource_verifier.verify_request(
+                method=request.method,
+                url=str(request.url),
+                headers=dict(request.headers.items()),
+                body=raw_body,
+            )
+        except AAuthResourceError as exc:
+            return JSONResponse(
+                {"error": exc.message, "code": exc.code},
+                status_code=exc.status_code,
+                headers=exc.headers(),
+            )
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "JSON object required"}, status_code=400)
+        dispatch_id = payload.get("dispatchId")
+        operation = payload.get("operation")
+        if not isinstance(dispatch_id, str) or not dispatch_id.strip():
+            return JSONResponse({"error": "dispatchId is required"}, status_code=400)
+        if not isinstance(operation, str) or not operation.strip():
+            return JSONResponse({"error": "operation is required"}, status_code=400)
+
+        op = operation.strip()
+        handler_fn = registered_tools.get(op)
+        if handler_fn is None:
+            return JSONResponse({"error": f"unknown tool operation: {op}"}, status_code=404)
+        context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
+        arguments = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
+        result = handler_fn(
+            dispatch_id=dispatch_id.strip(),
+            operation=op,
+            context=context,
+            arguments=arguments,
+            agent=agent,
+        )
+        if inspect.isawaitable(result):
+            result = await result
+        return JSONResponse(
+            {
+                "ok": True,
+                "dispatchId": dispatch_id.strip(),
+                "operation": op,
+                "agent": agent.to_dict(),
+                "result": result,
+            }
+        )
+
     application = Starlette(
         routes=[
             Route("/healthz", health),
+            Route("/.well-known/aauth-resource.json", aauth_resource_metadata_route, methods=["GET"]),
+            Route("/aauth/verification-policy", get_aauth_policy_route, methods=["GET"]),
+            Route("/aauth/verification-policy", put_aauth_policy_route, methods=["PUT"]),
+            Route("/tools/execute", tools_execute_route, methods=["POST"]),
             Route("/assistants", create_assistant_route, methods=["POST"]),
             Route("/assistants", list_assistants_route, methods=["GET"]),
             Route("/assistants/{assistant_id}", get_assistant_route, methods=["GET"]),
@@ -1164,6 +1279,7 @@ def create_app(
     application.add_middleware(ReA2AExtensionMiddleware)
     application.state.runtime = runtime
     application.state.behaviors = behaviors
+    application.state.aauth_resource = resource_verifier
     return application
 
 
