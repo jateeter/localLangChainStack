@@ -872,6 +872,21 @@ def refuse_outbound_switches(environ=os.environ) -> None:
         raise RuntimeError(f"LangSmith tracing or gateway is switched on ({', '.join(on)}); no data leaves the install.")
 
 
+def _resolve_aauth_policy_token(explicit: str | None) -> str | None:
+    if explicit is not None:
+        return explicit
+    token_file = os.getenv("RE_AAUTH_POLICY_TOKEN_FILE", "").strip()
+    if token_file and Path(token_file).is_file():
+        val = Path(token_file).read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    for env_var in ("RE_AAUTH_POLICY_TOKEN", "RE_OPERATOR_TOKEN", "ADMIN_TOKEN"):
+        val = os.getenv(env_var, "").strip()
+        if val:
+            return val
+    return None
+
+
 def create_app(
     state_dir: str | os.PathLike,
     behaviors_dir: str | os.PathLike | None = None,
@@ -891,11 +906,7 @@ def create_app(
     )
     resource_verifier = aauth_resource if aauth_resource is not None else AAuthResourceVerifier.from_env()
     registered_tools: dict[str, Any] = dict(tool_handlers or {})
-    resolved_operator_token = (
-        operator_token
-        if operator_token is not None
-        else (os.getenv("RE_OPERATOR_TOKEN", "").strip() or os.getenv("ADMIN_TOKEN", "").strip() or None)
-    )
+    resolved_operator_token = _resolve_aauth_policy_token(operator_token)
     runtime = Runtime(state_dir, capability_verifier=verifier)
     behaviors = load_behaviors(behaviors_dir)
     app_card = build_card(behaviors)
@@ -1195,6 +1206,10 @@ def create_app(
             updated = resource_verifier.set_config(body)
         except AAuthResourceError as exc:
             return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+        logging.getLogger(__name__).info(
+            "aauth.verification_policy.updated %s",
+            json.dumps(updated, sort_keys=True),
+        )
         return JSONResponse(updated)
 
     async def tools_execute_route(request):
