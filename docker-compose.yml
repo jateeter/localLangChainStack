@@ -1,3 +1,9 @@
+# The project name is fixed here rather than taken from the checkout's directory,
+# and RE_COMPOSE_PREFIX (unset: no prefix, today's name) gives a second workspace
+# on the same Docker its own projects, volumes and images (RealityEngine_CI
+# scripts/nightly-regression.sh; owner, 2026-12-30).
+name: ${RE_COMPOSE_PREFIX:-}locallangchainstack
+
 services:
   langgraph-agent:
     build: .
