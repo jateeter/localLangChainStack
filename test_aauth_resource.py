@@ -1,6 +1,7 @@
 """ASGI & unit tests for AAUTH-14 resource role on /tools/execute (#27)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import aauth_resource
 import aauth_signing
 import app as app_module
+import ifrs_workflow
 from capability import ALLOWED_ALG, _b64u_encode, public_jwk_from_private
 
 
@@ -295,6 +297,378 @@ class AAuthToolsResourceTests(unittest.IsolatedAsyncioTestCase):
         exp_res = await self.client.post("/tools/execute", content=raw, headers={"content-type": "application/json", **exp_hdrs})
         self.assertEqual(exp_res.status_code, 401)
         self.assertEqual(exp_res.headers.get("signature-error"), "error=expired_jwt")
+
+
+class AAuthIfrsToolBindingTests(unittest.IsolatedAsyncioTestCase):
+    """Per-agent / per-frame IFRS tool handler binding on POST /tools/execute (#32)."""
+
+    async def asyncSetUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.clock = [1798483200]
+        self.ap_priv = Ed25519PrivateKey.generate()
+        self.ap_pub = public_jwk_from_private(self.ap_priv)
+        self.agent_a_priv = Ed25519PrivateKey.generate()
+        self.agent_b_priv = Ed25519PrivateKey.generate()
+        self.clone_a_priv = Ed25519PrivateKey.generate()
+        self.ap_issuer = "https://lifecycle.local:8443"
+        self.resource_issuer = "https://langchain.local:8510"
+        self.agent_a_sub = "aauth:ifrs-steward@agents.realityengine.local"
+        self.agent_b_sub = "aauth:other-agent@agents.realityengine.local"
+        self.clone_a_sub = "aauth:ifrs-steward+clone-01@agents.realityengine.local"
+
+        self.pinned_uri = "https://pod.local/ifrs/disclosure-01.md"
+        self.pinned_body = b"IFRS 15 revenue recognition disclosure draft"
+        self.pinned_sha = hashlib.sha256(self.pinned_body).hexdigest()
+        self.unpinned_uri = "https://pod.local/ifrs/secret-other.md"
+        self.pod_docs = {
+            self.pinned_uri: self.pinned_body,
+            self.unpinned_uri: b"Unpinned secret document",
+        }
+        self.seen_rag_requests: list[dict[str, Any]] = []
+        self.gov_disposition = "allow"
+        self.gov_hooks: list[tuple[str, dict[str, Any]]] = []
+
+        async def _pod_fetcher(uri: str, *, revision: str, **_kwargs: Any) -> bytes:
+            return self.pod_docs[uri]
+
+        def _rag_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            self.seen_rag_requests.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "passages": [
+                        {
+                            "uri": "https://rag.local/ifrs/standard-15.md",
+                            "revision": "rev-15",
+                            "text": "Recognise revenue to depict transfer of promised goods.",
+                            "score": 0.94,
+                        }
+                    ]
+                },
+            )
+
+        self.rag_client = ifrs_workflow.ScopedRagClient(
+            base_url="https://localai.local:4000",
+            client_kwargs={},
+            transport=httpx.MockTransport(_rag_handler),
+            require_signing=False,
+        )
+
+        class _GovPort:
+            def __init__(self, parent: AAuthIfrsToolBindingTests) -> None:
+                self._parent = parent
+
+            async def evaluate(self, hook: str, payload: dict[str, Any]) -> dict[str, Any]:
+                self._parent.gov_hooks.append((hook, payload))
+                return {"disposition": self._parent.gov_disposition}
+
+        self.verifier = aauth_resource.AAuthResourceVerifier(
+            resource_issuer=self.resource_issuer,
+            trusted_issuers={self.ap_issuer: [self.ap_pub]},
+            now_fn=lambda: self.clock[0],
+        )
+        # Note: tool_handlers is omitted (production default) so /tools/execute
+        # resolves per-assistant IFRS handlers from Runtime.assistants (#32).
+        self.asgi_app = app_module.create_app(
+            self._tmp.name,
+            aauth_resource=self.verifier,
+            rag_client=self.rag_client,
+            pod_fetcher=_pod_fetcher,
+            governance_port=_GovPort(self),
+        )
+        self.runtime = self.asgi_app.state.runtime
+        await self.runtime.start()
+        self.transport = httpx.ASGITransport(app=self.asgi_app)
+
+    async def asyncTearDown(self) -> None:
+        await self.runtime.stop()
+        self._tmp.cleanup()
+
+    def _signed_client(self, priv: Ed25519PrivateKey, sub: str, *, parent_agent: str | None = None) -> httpx.AsyncClient:
+        tok = _mint_agent_jwt(self.ap_priv, priv, sub=sub, parent_agent=parent_agent, now=self.clock[0])
+        signer = aauth_signing.AgentSigner(private_key=priv, agent_token=tok, now_fn=lambda: self.clock[0])
+        return httpx.AsyncClient(transport=self.transport, base_url=self.resource_issuer, auth=signer)
+
+    def _create_ifrs_assistant(
+        self,
+        assistant_id: str,
+        *,
+        aauth_agent: str,
+        frame_id: str = "frame-ifrs-1",
+        tools: tuple[str, ...] = ("ifrs.read_pinned_doc", "ifrs.rag_retrieve", "ifrs.stage_artifact"),
+        capability_scope: tuple[str, ...] = ("frame.read", "pod.read"),
+        allowed_rag_scope: str = "ifrs-accounting",
+        generation: int = 2,
+    ) -> None:
+        self.runtime.assistants.create(
+            assistant_id,
+            graph_id="ifrs-stewardship",
+            frame_id=frame_id,
+            capability_scope=capability_scope,
+            tools=tools,
+            metadata={
+                "aauthAgent": aauth_agent,
+                "allowedRagScope": allowed_rag_scope,
+                "frame": {
+                    "documents": [
+                        {"uri": self.pinned_uri, "revision": "rev-1", "sha256": self.pinned_sha}
+                    ],
+                    "continuation": {"continuationId": "cont-1", "generation": generation},
+                },
+            },
+        )
+
+    async def test_all_three_ifrs_tools_dispatch_per_agent_and_persist_cas_revisions(self) -> None:
+        self._create_ifrs_assistant("asst-ifrs-a", aauth_agent=self.agent_a_sub)
+
+        async with self._signed_client(self.agent_a_priv, self.agent_a_sub) as client:
+            # 1. ifrs.read_pinned_doc (auto-resolved by agent.sub)
+            r_doc = await client.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "disp-1",
+                    "operation": "ifrs.read_pinned_doc",
+                    "arguments": {"uri": self.pinned_uri},
+                },
+            )
+            self.assertEqual(r_doc.status_code, 200, r_doc.text)
+            body_doc = r_doc.json()
+            self.assertEqual(body_doc["assistantId"], "asst-ifrs-a")
+            self.assertEqual(body_doc["frameId"], "frame-ifrs-1")
+            self.assertEqual(body_doc["result"]["sha256"], self.pinned_sha)
+            self.assertIn("IFRS 15", body_doc["result"]["text"])
+
+            # 2. ifrs.rag_retrieve
+            r_rag = await client.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "disp-2",
+                    "operation": "ifrs.rag_retrieve",
+                    "arguments": {"query": "revenue recognition criteria", "topK": 3},
+                },
+            )
+            self.assertEqual(r_rag.status_code, 200, r_rag.text)
+            receipts = r_rag.json()["result"]["receipts"]
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0]["scope"], "ifrs-accounting")
+            self.assertEqual(self.seen_rag_requests[0]["filter"]["frameId"], "frame-ifrs-1")
+
+            # 3. ifrs.stage_artifact (revision 0 -> 1)
+            r_stage = await client.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "disp-3",
+                    "operation": "ifrs.stage_artifact",
+                    "arguments": {
+                        "artifactKey": "disclosure-note-15",
+                        "content": "Final IFRS 15 note",
+                        "expectedRevision": 0,
+                    },
+                },
+            )
+            self.assertEqual(r_stage.status_code, 200, r_stage.text)
+            receipt = r_stage.json()["result"]["receipt"]
+            self.assertEqual(receipt["revision"], 1)
+            self.assertEqual(receipt["assistantId"], "asst-ifrs-a")
+            self.assertEqual(receipt["frameId"], "frame-ifrs-1")
+
+            # 4. Stale CAS revision -> 409 stale_revision
+            r_stale = await client.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "disp-4",
+                    "operation": "ifrs.stage_artifact",
+                    "arguments": {
+                        "artifactKey": "disclosure-note-15",
+                        "content": "Conflicting write",
+                        "expectedRevision": 0,
+                    },
+                },
+            )
+            self.assertEqual(r_stale.status_code, 409)
+            self.assertEqual(r_stale.json()["code"], "stale_revision")
+
+        # Governance hooks fired for every allowed invocation
+        self.assertIn("steps/toolCallRequest", [h[0] for h in self.gov_hooks])
+        self.assertIn("steps/toolCallResult", [h[0] for h in self.gov_hooks])
+
+    async def test_cross_agent_clone_frame_pin_tool_and_scope_isolation(self) -> None:
+        self._create_ifrs_assistant(
+            "asst-ifrs-a",
+            aauth_agent=self.agent_a_sub,
+            tools=("ifrs.read_pinned_doc", "ifrs.rag_retrieve"),
+            capability_scope=("frame.read",),
+        )
+        self._create_ifrs_assistant(
+            "asst-ifrs-clone-1",
+            aauth_agent=self.clone_a_sub,
+            frame_id="frame-ifrs-clone",
+            tools=("ifrs.stage_artifact",),
+            capability_scope=("frame.read", "pod.read"),
+        )
+
+        # 1. Agent B has no bound assistant -> 403 agent_not_bound; targeting A's assistant -> 403 agent_assistant_mismatch
+        async with self._signed_client(self.agent_b_priv, self.agent_b_sub) as client_b:
+            r_none = await client_b.post(
+                "/tools/execute",
+                json={"dispatchId": "d-b1", "operation": "ifrs.rag_retrieve", "arguments": {"query": "q"}},
+            )
+            self.assertEqual(r_none.status_code, 403)
+            self.assertEqual(r_none.json()["code"], "agent_not_bound")
+
+            r_hijack = await client_b.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-b2",
+                    "operation": "ifrs.rag_retrieve",
+                    "context": {"assistantId": "asst-ifrs-a"},
+                    "arguments": {"query": "q"},
+                },
+            )
+            self.assertEqual(r_hijack.status_code, 403)
+            self.assertEqual(r_hijack.json()["code"], "agent_assistant_mismatch")
+
+        # 2. Depth-1 clone cannot use parent's assistant, CAN use its own clone-bound assistant
+        async with self._signed_client(self.clone_a_priv, self.clone_a_sub, parent_agent=self.agent_a_sub) as clone_client:
+            r_parent = await clone_client.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-c1",
+                    "operation": "ifrs.rag_retrieve",
+                    "context": {"assistantId": "asst-ifrs-a"},
+                    "arguments": {"query": "q"},
+                },
+            )
+            self.assertEqual(r_parent.status_code, 403)
+            self.assertEqual(r_parent.json()["code"], "agent_assistant_mismatch")
+
+            r_own = await clone_client.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-c2",
+                    "operation": "ifrs.stage_artifact",
+                    "arguments": {"artifactKey": "clone-note", "content": "Clone draft", "expectedRevision": 0},
+                },
+            )
+            self.assertEqual(r_own.status_code, 200, r_own.text)
+            self.assertEqual(r_own.json()["assistantId"], "asst-ifrs-clone-1")
+            self.assertEqual(r_own.json()["frameId"], "frame-ifrs-clone")
+
+        # 3. Per-assistant tool/scope/frame/RAG/pin/governance enforcement for Agent A
+        async with self._signed_client(self.agent_a_priv, self.agent_a_sub) as client_a:
+            # Unbound tool -> 403 tool_not_bound
+            r_unbound = await client_a.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-a1",
+                    "operation": "ifrs.stage_artifact",
+                    "arguments": {"artifactKey": "k", "content": "v", "expectedRevision": 0},
+                },
+            )
+            self.assertEqual(r_unbound.status_code, 403)
+            self.assertEqual(r_unbound.json()["code"], "tool_not_bound")
+
+            # Missing pod.read scope -> 403 scope_denied
+            r_scope = await client_a.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-a2",
+                    "operation": "ifrs.read_pinned_doc",
+                    "arguments": {"uri": self.pinned_uri},
+                },
+            )
+            self.assertEqual(r_scope.status_code, 403)
+            self.assertEqual(r_scope.json()["code"], "scope_denied")
+
+            # Cross-frame mismatch -> 403 frame_mismatch
+            r_frame = await client_a.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-a3",
+                    "operation": "ifrs.rag_retrieve",
+                    "context": {"assistantId": "asst-ifrs-a", "frameId": "frame-other"},
+                    "arguments": {"query": "q"},
+                },
+            )
+            self.assertEqual(r_frame.status_code, 403)
+            self.assertEqual(r_frame.json()["code"], "frame_mismatch")
+
+            # Cross-RAG-scope -> 403 rag_scope_denied
+            r_rag_scope = await client_a.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-a4",
+                    "operation": "ifrs.rag_retrieve",
+                    "arguments": {"query": "q", "scope": "forbidden-scope"},
+                },
+            )
+            self.assertEqual(r_rag_scope.status_code, 403)
+            self.assertEqual(r_rag_scope.json()["code"], "rag_scope_denied")
+
+            # Governance deny -> 403 forbidden
+            self.gov_disposition = "deny"
+            r_gov = await client_a.post(
+                "/tools/execute",
+                json={"dispatchId": "d-a5", "operation": "ifrs.rag_retrieve", "arguments": {"query": "q"}},
+            )
+            self.assertEqual(r_gov.status_code, 403)
+            self.assertEqual(r_gov.json()["code"], "forbidden")
+            self.gov_disposition = "allow"
+
+            # Unknown operation -> 404
+            r_unk = await client_a.post(
+                "/tools/execute",
+                json={"dispatchId": "d-a6", "operation": "ifrs.nonexistent", "arguments": {}},
+            )
+            self.assertEqual(r_unk.status_code, 404)
+
+    async def test_caller_cannot_self_pin_unpinned_document_and_ambiguity_requires_assistant_id(self) -> None:
+        self._create_ifrs_assistant("asst-a1", aauth_agent=self.agent_a_sub, frame_id="frame-1")
+        self._create_ifrs_assistant("asst-a2", aauth_agent=self.agent_a_sub, frame_id="frame-2")
+
+        async with self._signed_client(self.agent_a_priv, self.agent_a_sub) as client_a:
+            # Ambiguous without assistantId -> 409 assistant_ambiguous
+            r_amb = await client_a.post(
+                "/tools/execute",
+                json={"dispatchId": "d-amb", "operation": "ifrs.rag_retrieve", "arguments": {"query": "q"}},
+            )
+            self.assertEqual(r_amb.status_code, 409)
+            self.assertEqual(r_amb.json()["code"], "assistant_ambiguous")
+
+            # Caller attempts to inject an unpinned document via context.frame.documents -> ignored, 403 pinned_document_error
+            forged_sha = hashlib.sha256(self.pod_docs[self.unpinned_uri]).hexdigest()
+            r_pin = await client_a.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-pin",
+                    "operation": "ifrs.read_pinned_doc",
+                    "context": {
+                        "assistantId": "asst-a1",
+                        "frame": {
+                            "assetId": "frame-1",
+                            "documents": [{"uri": self.unpinned_uri, "revision": "rev-1", "sha256": forged_sha}],
+                        },
+                    },
+                    "arguments": {"uri": self.unpinned_uri},
+                },
+            )
+            self.assertEqual(r_pin.status_code, 403)
+            self.assertEqual(r_pin.json()["code"], "pinned_document_error")
+
+            # Deleting an assistant immediately revokes its /tools/execute binding -> 404
+            self.runtime.delete_assistant("asst-a2")
+            r_del = await client_a.post(
+                "/tools/execute",
+                json={
+                    "dispatchId": "d-del",
+                    "operation": "ifrs.rag_retrieve",
+                    "context": {"assistantId": "asst-a2"},
+                    "arguments": {"query": "q"},
+                },
+            )
+            self.assertEqual(r_del.status_code, 404)
+            self.assertEqual(r_del.json()["code"], "assistant_not_found")
 
 
 if __name__ == "__main__":

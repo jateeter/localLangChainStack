@@ -356,14 +356,19 @@ class Runtime:
         self.engine = create_async_engine(f"sqlite+aiosqlite:///{self.state_dir / 'tasks.sqlite'}")
         self.task_store = DatabaseTaskStore(self.engine)
         self.assistants = AssistantRegistry(self.state_dir)
+        self.outbox: Any = None
         self.capability_verifier = capability_verifier or CapabilityVerifier.from_env()
         self.graph = None
         self._stack: contextlib.AsyncExitStack | None = None
         self._index: sqlite3.Connection | None = None
 
     async def start(self) -> None:
+        from ifrs_workflow import VersionedArtifactOutbox
+
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.assistants.start()
+        self.outbox = VersionedArtifactOutbox(self.state_dir)
+        self.outbox.start()
         self._index = sqlite3.connect(self.state_dir / "dispatches.sqlite", check_same_thread=False)
         self._index.execute(
             "CREATE TABLE IF NOT EXISTS dispatches (dispatch_id TEXT PRIMARY KEY, task_id TEXT NOT NULL)"
@@ -400,6 +405,9 @@ class Runtime:
         if self._index is not None:
             self._index.close()
             self._index = None
+        if self.outbox is not None:
+            self.outbox.stop()
+            self.outbox = None
         self.assistants.stop()
         await self.engine.dispose()
 
@@ -896,6 +904,9 @@ def create_app(
     aauth_resource: AAuthResourceVerifier | None = None,
     tool_handlers: dict[str, Any] | None = None,
     operator_token: str | None = None,
+    rag_client: Any = None,
+    pod_fetcher: Any = None,
+    governance_port: Any = None,
 ) -> Starlette:
     """The service. `behaviors_dir` holds runtime-neutral behaviors (`*.agent.json`,
     RE_BEHAVIORS_DIR); each is a skill on the card and runs when a dispatch names it."""
@@ -1212,12 +1223,22 @@ def create_app(
         )
         return JSONResponse(updated)
 
+    IFRS_TOOL_OPERATIONS = frozenset(
+        {"ifrs.read_pinned_doc", "ifrs.rag_retrieve", "ifrs.stage_artifact"}
+    )
+
     async def tools_execute_route(request):
-        """AAUTH-14 (#27): IFRS document-workflow `/tools/execute` resource route.
+        """AAUTH-14 (#27, #32): IFRS document-workflow `/tools/execute` resource route.
 
         Accepts ONLY AAuth RFC 9421 + Signature-Key (`jwt`) signed agents.
         Unsigned and Bearer-only requests are refused with 401 + Signature-Error
         + AAuth-Requirement.
+
+        Explicit `tool_handlers` (tests/extensions) run first; otherwise known
+        IFRS operations (`ifrs.read_pinned_doc`, `ifrs.rag_retrieve`,
+        `ifrs.stage_artifact`) resolve the verified AAuth agent's active
+        assistant and frame binding and dispatch strictly per assistant via
+        `ScopedToolExecutor` over `build_ifrs_tool_registry` (#32).
         """
         raw_body = await request.body()
         try:
@@ -1248,25 +1269,194 @@ def create_app(
             return JSONResponse({"error": "operation is required"}, status_code=400)
 
         op = operation.strip()
-        handler_fn = registered_tools.get(op)
-        if handler_fn is None:
-            return JSONResponse({"error": f"unknown tool operation: {op}"}, status_code=404)
         context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
         arguments = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
-        result = handler_fn(
-            dispatch_id=dispatch_id.strip(),
-            operation=op,
-            context=context,
-            arguments=arguments,
-            agent=agent,
+        handler_fn = registered_tools.get(op)
+        if handler_fn is not None:
+            result = handler_fn(
+                dispatch_id=dispatch_id.strip(),
+                operation=op,
+                context=context,
+                arguments=arguments,
+                agent=agent,
+            )
+            if inspect.isawaitable(result):
+                result = await result
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "dispatchId": dispatch_id.strip(),
+                    "operation": op,
+                    "agent": agent.to_dict(),
+                    "result": result,
+                }
+            )
+
+        if op not in IFRS_TOOL_OPERATIONS:
+            return JSONResponse({"error": f"unknown tool operation: {op}"}, status_code=404)
+
+        if runtime.outbox is None or runtime.assistants._conn is None:
+            return JSONResponse(
+                {"error": "assistant runtime not started", "code": "runtime_not_ready"},
+                status_code=503,
+            )
+
+        requested_aid = context.get("assistantId")
+        requested_aid = requested_aid.strip() if isinstance(requested_aid, str) and requested_aid.strip() else None
+        requested_fid = context.get("frameId")
+        requested_fid = requested_fid.strip() if isinstance(requested_fid, str) and requested_fid.strip() else None
+        ctx_frame = context.get("frame")
+        if isinstance(ctx_frame, dict):
+            frame_asset = ctx_frame.get("assetId")
+            frame_asset = frame_asset.strip() if isinstance(frame_asset, str) and frame_asset.strip() else None
+            if requested_fid and frame_asset and requested_fid != frame_asset:
+                return JSONResponse(
+                    {"error": "frameId mismatch in context", "code": "frame_mismatch"},
+                    status_code=403,
+                )
+            if not requested_fid and frame_asset:
+                requested_fid = frame_asset
+
+        if requested_aid is not None:
+            rec = runtime.assistants.get(requested_aid)
+            if rec is None:
+                return JSONResponse(
+                    {"error": f"assistant {requested_aid!r} not found or inactive", "code": "assistant_not_found"},
+                    status_code=404,
+                )
+            bound_agent = (rec.metadata or {}).get("aauthAgent")
+            if not isinstance(bound_agent, str) or bound_agent.strip() != agent.sub:
+                return JSONResponse(
+                    {"error": "verified AAuth agent is not bound to assistant", "code": "agent_assistant_mismatch"},
+                    status_code=403,
+                )
+        else:
+            matches = [
+                a
+                for a in runtime.assistants.list_active(frame_id=requested_fid)
+                if isinstance((a.metadata or {}).get("aauthAgent"), str)
+                and a.metadata["aauthAgent"].strip() == agent.sub
+            ]
+            if not matches:
+                return JSONResponse(
+                    {"error": "no active assistant bound to verified AAuth agent", "code": "agent_not_bound"},
+                    status_code=403,
+                )
+            if len(matches) > 1:
+                return JSONResponse(
+                    {
+                        "error": "multiple active assistants bound to agent; specify context.assistantId",
+                        "code": "assistant_ambiguous",
+                    },
+                    status_code=409,
+                )
+            rec = matches[0]
+
+        if not rec.frame_id:
+            return JSONResponse(
+                {"error": f"assistant {rec.assistant_id!r} has no bound frameId", "code": "frame_not_bound"},
+                status_code=403,
+            )
+        if requested_fid is not None and requested_fid != rec.frame_id:
+            return JSONResponse(
+                {
+                    "error": f"frameId {requested_fid!r} does not match assistant frame {rec.frame_id!r}",
+                    "code": "frame_mismatch",
+                },
+                status_code=403,
+            )
+
+        # Build trusted server-side frame solely from the assistant's persisted
+        # metadata (never trusting caller-supplied document pins in context).
+        meta = rec.metadata if isinstance(rec.metadata, dict) else {}
+        meta_frame = meta.get("frame") if isinstance(meta.get("frame"), dict) else {}
+        trusted_cont = dict(meta_frame.get("continuation") or {})
+        trusted_frame: dict[str, Any] = {
+            "assetId": rec.frame_id,
+            "documents": list(meta_frame.get("documents") or []),
+            "upstreamRefs": list(meta_frame.get("upstreamRefs") or []),
+            "continuation": trusted_cont,
+        }
+        continuation_id = str(trusted_cont.get("continuationId") or dispatch_id.strip())
+        scoped_cap = CapabilityClaims(
+            frame_id=rec.frame_id,
+            continuation_id=continuation_id,
+            scopes=frozenset(rec.capability_scope),
+            jti=agent.jti,
+            subject=agent.sub,
+            issuer=agent.iss,
+            exp=agent.exp,
+            raw_token="",
         )
-        if inspect.isawaitable(result):
-            result = await result
+
+        import ifrs_workflow
+        from aauth_signing import AAuthSigningError, AgentSigner
+        from tools import (
+            PinnedDocumentError,
+            ScopeDeniedError,
+            ScopedToolExecutor,
+            ToolNotBoundError,
+            make_signed_pod_fetcher,
+        )
+
+        effective_rag = rag_client if rag_client is not None else ifrs_workflow.ScopedRagClient()
+        if pod_fetcher is not None:
+            effective_pod_fetcher = pod_fetcher
+        else:
+            env_signer = AgentSigner.from_env()
+            if env_signer is not None:
+                effective_pod_fetcher = make_signed_pod_fetcher(env_signer)
+            else:
+                async def _unconfigured_pod_fetcher(*_args: Any, **_kwargs: Any) -> bytes:
+                    raise AAuthSigningError(
+                        "signer_required",
+                        "ifrs.read_pinned_doc requires a configured AgentSigner or pod_fetcher",
+                    )
+                effective_pod_fetcher = _unconfigured_pod_fetcher
+
+        allowed_rag_scope = str(meta.get("allowedRagScope") or "ifrs-accounting")
+        ifrs_reg = ifrs_workflow.build_ifrs_tool_registry(
+            outbox=runtime.outbox,
+            rag_client=effective_rag,
+            frame=trusted_frame,
+            assistant_id=rec.assistant_id,
+            capability=scoped_cap,
+            pod_fetcher=effective_pod_fetcher,
+            allowed_rag_scope=allowed_rag_scope,
+        )
+        executor = ScopedToolExecutor(
+            assistant=rec,
+            capability=scoped_cap,
+            frame=trusted_frame,
+            registry=ifrs_reg,
+            governance_port=governance_port,
+        )
+        try:
+            result = await executor.invoke(op, arguments)
+        except ToolNotBoundError as exc:
+            return JSONResponse({"error": str(exc), "code": "tool_not_bound"}, status_code=403)
+        except ScopeDeniedError as exc:
+            return JSONResponse({"error": str(exc), "code": "scope_denied"}, status_code=403)
+        except ifrs_workflow.RagScopeError as exc:
+            return JSONResponse({"error": str(exc), "code": "rag_scope_denied"}, status_code=403)
+        except PinnedDocumentError as exc:
+            return JSONResponse({"error": str(exc), "code": "pinned_document_error"}, status_code=403)
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc), "code": "forbidden"}, status_code=403)
+        except ifrs_workflow.StaleRevisionError as exc:
+            return JSONResponse({"error": str(exc), "code": "stale_revision"}, status_code=409)
+        except AAuthSigningError as exc:
+            return JSONResponse({"error": exc.message, "code": exc.code}, status_code=503)
+        except (KeyError, ValueError, TypeError) as exc:
+            return JSONResponse({"error": str(exc), "code": "invalid_arguments"}, status_code=400)
+
         return JSONResponse(
             {
                 "ok": True,
                 "dispatchId": dispatch_id.strip(),
                 "operation": op,
+                "assistantId": rec.assistant_id,
+                "frameId": rec.frame_id,
                 "agent": agent.to_dict(),
                 "result": result,
             }
