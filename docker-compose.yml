@@ -34,5 +34,12 @@ services:
     security_opt:
       - no-new-privileges:true
 
+networks:
+  default:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${LANGCHAIN_SUBNET:-10.206.0.0/16}
+
 volumes:
   langstack-state:
