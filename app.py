@@ -916,6 +916,8 @@ def create_app(
         require_capability=require_capability,
     )
     resource_verifier = aauth_resource if aauth_resource is not None else AAuthResourceVerifier.from_env()
+    from tools import AcsGovernancePort
+    resolved_governance_port = governance_port if governance_port is not None else AcsGovernancePort.from_env()
     registered_tools: dict[str, Any] = dict(tool_handlers or {})
     resolved_operator_token = _resolve_aauth_policy_token(operator_token)
     runtime = Runtime(state_dir, capability_verifier=verifier)
@@ -1392,6 +1394,8 @@ def create_app(
         import ifrs_workflow
         from aauth_signing import AAuthSigningError, AgentSigner
         from tools import (
+            AcsGovernancePort,
+            GovernanceUnavailableError,
             PinnedDocumentError,
             ScopeDeniedError,
             ScopedToolExecutor,
@@ -1429,7 +1433,7 @@ def create_app(
             capability=scoped_cap,
             frame=trusted_frame,
             registry=ifrs_reg,
-            governance_port=governance_port,
+            governance_port=resolved_governance_port,
         )
         try:
             result = await executor.invoke(op, arguments)
@@ -1441,6 +1445,8 @@ def create_app(
             return JSONResponse({"error": str(exc), "code": "rag_scope_denied"}, status_code=403)
         except PinnedDocumentError as exc:
             return JSONResponse({"error": str(exc), "code": "pinned_document_error"}, status_code=403)
+        except GovernanceUnavailableError as exc:
+            return JSONResponse({"error": str(exc), "code": "governance_unconfigured"}, status_code=403)
         except PermissionError as exc:
             return JSONResponse({"error": str(exc), "code": "forbidden"}, status_code=403)
         except ifrs_workflow.StaleRevisionError as exc:

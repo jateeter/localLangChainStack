@@ -463,5 +463,10 @@ def build_ifrs_tool_registry(
     return {
         "ifrs.read_pinned_doc": ToolSpec("ifrs.read_pinned_doc", ("pod.read",), _read_doc),
         "ifrs.rag_retrieve": ToolSpec("ifrs.rag_retrieve", ("frame.read",), _rag_query),
-        "ifrs.stage_artifact": ToolSpec("ifrs.stage_artifact", ("frame.read", "pod.read"), _stage_artifact),
+        "ifrs.stage_artifact": ToolSpec(
+            "ifrs.stage_artifact",
+            ("frame.read", "pod.read"),
+            _stage_artifact,
+            mutating=True,
+        ),
     }
