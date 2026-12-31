@@ -923,6 +923,97 @@ class ProductionGovernancePortTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     os.environ[k] = v
 
+    async def test_acs_governance_port_verifies_rfc8785_whole_number_floats_and_redacts_transport_errors(self) -> None:
+        import hmac as _hmac
+        from jcs import jcs_dumps
+        from tools import AcsGovernancePort, _hkdf_sha256_session_key
+
+        master_bytes = bytes.fromhex("fedcba9876543210" * 4)
+
+        def _sign_jcs(session_id: str, body: dict) -> dict:
+            sk = _hkdf_sha256_session_key(master_bytes, session_id)
+            sig = _hmac.new(sk, jcs_dumps(body).encode("utf-8"), hashlib.sha256).hexdigest()
+            return {**body, "signature": sig}
+
+        # Guardian replies carry integral floats (1.0, 1767139200000.0) signed
+        # with RFC 8785 canonical JSON (1, 1767139200000), which plain
+        # json.dumps(sort_keys=True) would have formatted as 1.0 / 1767139200000.0.
+        def _float_guardian(req: httpx.Request) -> httpx.Response:
+            payload = json.loads(req.content.decode("utf-8"))
+            method = payload["method"]
+            params = payload["params"]
+            if method == "handshake/hello":
+                sid = params["session_id"]
+                body = {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"acs_version": "0.1.5", "ok": True, "timestamp": 1767139200000.0},
+                }
+                return httpx.Response(200, json=_sign_jcs(sid, body))
+            sid = params["metadata"]["session_id"]
+            body = {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "disposition": "allow",
+                    "reason": "jcs-float-ok",
+                    "score": 1.0,
+                    "timestamp": 1767139200000.0,
+                },
+            }
+            return httpx.Response(200, json=_sign_jcs(sid, body))
+
+        port = AcsGovernancePort(
+            "https://acs.internal.test/acs",
+            master_key=master_bytes,
+            transport=httpx.MockTransport(_float_guardian),
+        )
+        decision = await port.evaluate(
+            "steps/toolCallRequest",
+            {"continuationId": "k-float", "assistantId": "a-1", "tool": "ifrs.stage_artifact"},
+        )
+        self.assertEqual(decision, {"disposition": "allow", "reason": "jcs-float-ok"})
+
+        # Non-RFC-8785 signature (over plain json.dumps with 1.0) must be rejected.
+        def _non_jcs_guardian(req: httpx.Request) -> httpx.Response:
+            payload = json.loads(req.content.decode("utf-8"))
+            sid = payload["params"].get("session_id") or payload["params"]["metadata"]["session_id"]
+            body = {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"acs_version": "0.1.5", "ok": True, "score": 1.0},
+            }
+            sk = _hkdf_sha256_session_key(master_bytes, sid)
+            non_jcs = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            sig = _hmac.new(sk, non_jcs, hashlib.sha256).hexdigest()
+            return httpx.Response(200, json={**body, "signature": sig})
+
+        bad_port = AcsGovernancePort(
+            "https://acs.internal.test/acs",
+            master_key=master_bytes,
+            transport=httpx.MockTransport(_non_jcs_guardian),
+        )
+        denied = await bad_port.evaluate(
+            "steps/toolCallRequest",
+            {"continuationId": "k-bad-jcs", "assistantId": "a-1", "tool": "ifrs.stage_artifact"},
+        )
+        self.assertEqual(denied, {"disposition": "deny", "reason": "guardian_signature_invalid"})
+
+        # Transport error must return a fixed reason code without leaking URL/exception text.
+        def _failing_transport(req: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("secret-internal-url https://acs.secret.internal/acs refused")
+
+        down_port = AcsGovernancePort(
+            "https://acs.secret.internal/acs",
+            master_key=master_bytes,
+            transport=httpx.MockTransport(_failing_transport),
+        )
+        down = await down_port.evaluate(
+            "steps/toolCallRequest",
+            {"continuationId": "k-down", "assistantId": "a-1", "tool": "ifrs.stage_artifact"},
+        )
+        self.assertEqual(down, {"disposition": "deny", "reason": "guardian_unavailable"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import inspect
-import json
+import logging
+import math
 import os
 import time
 import uuid
@@ -26,6 +27,9 @@ import lane_tls
 from aauth_signing import AgentSigner
 from assistants import AssistantRecord
 from capability import CapabilityClaims
+from jcs import jcs_bytes
+
+logger = logging.getLogger(__name__)
 
 
 class ToolNotBoundError(PermissionError):
@@ -53,7 +57,7 @@ class ToolSpec:
 
 
 def _jcs_bytes(obj: Any) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return jcs_bytes(obj)
 
 
 def _hkdf_sha256_session_key(master_key: bytes, session_id: str) -> bytes:
@@ -126,7 +130,15 @@ class AcsGovernancePort:
             os.getenv("LANGSTACK_ACS_MASTER_KEY_FILE") or os.getenv("RE_ACS_MASTER_KEY_FILE"),
         )
         raw_timeout = (os.getenv("LANGSTACK_ACS_TIMEOUT_SECONDS") or "").strip()
-        timeout_s = float(raw_timeout) if raw_timeout else 5.0
+        if raw_timeout:
+            try:
+                timeout_s = float(raw_timeout)
+            except ValueError as exc:
+                raise ValueError("LANGSTACK_ACS_TIMEOUT_SECONDS must be a positive finite number") from exc
+            if not math.isfinite(timeout_s) or timeout_s <= 0:
+                raise ValueError("LANGSTACK_ACS_TIMEOUT_SECONDS must be a positive finite number")
+        else:
+            timeout_s = 5.0
         return cls(url, master_key=key, timeout_s=timeout_s, transport=transport)
 
     async def evaluate(self, hook: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -183,7 +195,8 @@ class AcsGovernancePort:
                 resp.raise_for_status()
                 body = resp.json()
         except Exception as exc:
-            return {"disposition": "deny", "reason": f"guardian_unavailable:{exc}"}
+            logger.warning("ACS governance port call failed for %s: %s", hook, exc)
+            return {"disposition": "deny", "reason": "guardian_unavailable"}
 
         if not isinstance(body, dict):
             return {"disposition": "deny", "reason": "guardian_malformed"}
