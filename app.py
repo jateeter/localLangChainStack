@@ -52,6 +52,7 @@ from assistants import AssistantRecord, AssistantRegistry
 from behaviors import Behavior, from_document, load_behaviors
 from derive import DerivationError, corpus_root_from_env, derive_behavior
 from capability import CapabilityClaims, CapabilityError, CapabilityVerifier, verify_frame_alignment
+from jcs import _jcs_number, jcs_dumps
 
 logger = logging.getLogger(__name__)
 _CURRENT_ASSISTANT_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar("_current_assistant_id", default=None)
@@ -143,45 +144,6 @@ RE_EXTENSION_PREFIX = "https://github.com/jateeter/RealityEngine_CI/blob/"
 _FORBIDDEN_TOKEN_KEYS = frozenset({"bearer", "secret"})
 _DEFAULT_SKILLS = frozenset({"respond", "re.reply"})
 _VALID_PROFILES = frozenset({"dispatch", "frame"})
-
-
-def _jcs_number(value: int | float) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if not math.isfinite(value):
-        raise ValueError(f"JCS does not permit non-finite numbers: {value!r}")
-    if value == 0.0:
-        return "0"
-    if value.is_integer() and abs(value) < (1 << 53):
-        return str(int(value))
-    text = repr(value)
-    if "e" in text or "E" in text:
-        mantissa, exp = text.lower().split("e", 1)
-        exp_num = int(exp)
-        sign = "+" if exp_num >= 0 else "-"
-        return f"{mantissa}e{sign}{abs(exp_num)}"
-    return text
-
-
-def jcs_dumps(value: Any) -> str:
-    """Serialize any JSON-compatible value according to RFC 8785 (JCS)."""
-    if value is None:
-        return "null"
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return _jcs_number(value)
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False, allow_nan=False)
-    if isinstance(value, list):
-        return "[" + ",".join(jcs_dumps(item) for item in value) + "]"
-    if isinstance(value, dict):
-        items = sorted(value.items(), key=lambda kv: str(kv[0]).encode("utf-16-be"))
-        parts = [f"{json.dumps(str(k), ensure_ascii=False, allow_nan=False)}:{jcs_dumps(v)}" for k, v in items]
-        return "{" + ",".join(parts) + "}"
-    raise TypeError(f"Unsupported type for JCS serialization: {type(value).__name__}")
 
 
 def data_part(payload: dict[str, Any]) -> Part:
@@ -916,6 +878,8 @@ def create_app(
         require_capability=require_capability,
     )
     resource_verifier = aauth_resource if aauth_resource is not None else AAuthResourceVerifier.from_env()
+    from tools import AcsGovernancePort
+    resolved_governance_port = governance_port if governance_port is not None else AcsGovernancePort.from_env()
     registered_tools: dict[str, Any] = dict(tool_handlers or {})
     resolved_operator_token = _resolve_aauth_policy_token(operator_token)
     runtime = Runtime(state_dir, capability_verifier=verifier)
@@ -1392,6 +1356,8 @@ def create_app(
         import ifrs_workflow
         from aauth_signing import AAuthSigningError, AgentSigner
         from tools import (
+            AcsGovernancePort,
+            GovernanceUnavailableError,
             PinnedDocumentError,
             ScopeDeniedError,
             ScopedToolExecutor,
@@ -1429,7 +1395,7 @@ def create_app(
             capability=scoped_cap,
             frame=trusted_frame,
             registry=ifrs_reg,
-            governance_port=governance_port,
+            governance_port=resolved_governance_port,
         )
         try:
             result = await executor.invoke(op, arguments)
@@ -1441,6 +1407,8 @@ def create_app(
             return JSONResponse({"error": str(exc), "code": "rag_scope_denied"}, status_code=403)
         except PinnedDocumentError as exc:
             return JSONResponse({"error": str(exc), "code": "pinned_document_error"}, status_code=403)
+        except GovernanceUnavailableError as exc:
+            return JSONResponse({"error": str(exc), "code": "governance_unconfigured"}, status_code=403)
         except PermissionError as exc:
             return JSONResponse({"error": str(exc), "code": "forbidden"}, status_code=403)
         except ifrs_workflow.StaleRevisionError as exc:

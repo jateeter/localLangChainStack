@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from typing import Any
@@ -669,6 +670,370 @@ class AAuthIfrsToolBindingTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(r_del.status_code, 404)
             self.assertEqual(r_del.json()["code"], "assistant_not_found")
+
+
+class ProductionGovernancePortTests(unittest.IsolatedAsyncioTestCase):
+    """localLangChainStack#37: deployed create_app default governance port & fail-closed mutating tools."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.clock = [1798483200]
+        self.ap_priv = Ed25519PrivateKey.generate()
+        self.ap_pub = public_jwk_from_private(self.ap_priv)
+        self.agent_priv = Ed25519PrivateKey.generate()
+        self.issuer = "https://agents.realityengine.local"
+        self.agent_sub = "aauth:ifrs-steward@agents.realityengine.local"
+        self.verifier = aauth_resource.AAuthResourceVerifier(
+            trusted_issuers={self.issuer: [self.ap_pub]},
+            resource_issuer="https://langchain.internal.test",
+            now_fn=lambda: self.clock[0],
+        )
+        self.pinned_uri = "https://pod.internal.test/ifrs/tb.ttl"
+        self.pinned_bytes = b"ifrs:Balance 2500 ."
+        self.pinned_sha = hashlib.sha256(self.pinned_bytes).hexdigest()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _signed_client(self, app_obj) -> httpx.AsyncClient:
+        token = _mint_agent_jwt(
+            self.ap_priv,
+            self.agent_priv,
+            iss=self.issuer,
+            sub=self.agent_sub,
+            now=self.clock[0],
+        )
+        signer = aauth_signing.AgentSigner(
+            private_key=self.agent_priv,
+            agent_token=token,
+            now_fn=lambda: self.clock[0],
+        )
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_obj),
+            base_url="https://langchain.internal.test",
+            auth=signer,
+        )
+
+    def _seed_steward(self, app_obj) -> None:
+        app_obj.state.runtime.assistants.create(
+            "asst-prod-steward",
+            graph_id="ifrs-stewardship",
+            frame_id="frame-prod-1",
+            capability_scope=("frame.read", "pod.read", "outbox.write"),
+            tools=("ifrs.read_pinned_doc", "ifrs.rag_retrieve", "ifrs.stage_artifact"),
+            metadata={
+                "aauthAgent": self.agent_sub,
+                "allowedRagScope": "ifrs-accounting",
+                "frame": {
+                    "documents": [{"uri": self.pinned_uri, "revision": "rev-1", "sha256": self.pinned_sha}],
+                    "continuation": {"continuationId": "cont-prod-1", "generation": 1},
+                },
+            },
+        )
+
+    async def test_unconfigured_governance_port_refuses_mutating_tools_by_default_and_allows_explicit_opt_in(self) -> None:
+        from app import create_app
+
+        async def _pod_fetcher(uri: str, **_kwargs):
+            return self.pinned_bytes
+
+        saved = {
+            k: os.environ.pop(k, None)
+            for k in (
+                "LANGSTACK_ACS_URL",
+                "RE_ACS_URL",
+                "LANGSTACK_ACS_MASTER_KEY",
+                "RE_ACS_MASTER_KEY",
+                "RE_LANGSTACK_ALLOW_UNGOVERNED_TOOLS",
+            )
+        }
+        try:
+            # Production create_app call with NO governance_port argument and NO ACS env
+            app_obj = create_app(
+                self.tmp.name,
+                aauth_resource=self.verifier,
+                pod_fetcher=_pod_fetcher,
+            )
+            await app_obj.state.runtime.start()
+            try:
+                self._seed_steward(app_obj)
+
+                async with self._signed_client(app_obj) as client:
+                    # Read-only tool still works
+                    r_read = await client.post(
+                        "/tools/execute",
+                        json={
+                            "dispatchId": "d-ro-1",
+                            "operation": "ifrs.read_pinned_doc",
+                            "arguments": {"uri": self.pinned_uri},
+                        },
+                    )
+                    self.assertEqual(r_read.status_code, 200, r_read.text)
+
+                    # Mutating tool (ifrs.stage_artifact) is refused fail-closed 403 governance_unconfigured
+                    r_mut = await client.post(
+                        "/tools/execute",
+                        json={
+                            "dispatchId": "d-mut-1",
+                            "operation": "ifrs.stage_artifact",
+                            "arguments": {
+                                "artifactKey": "ifrs/note",
+                                "content": "should not persist",
+                                "expectedRevision": 0,
+                            },
+                        },
+                    )
+                    self.assertEqual(r_mut.status_code, 403, r_mut.text)
+                    self.assertEqual(r_mut.json()["code"], "governance_unconfigured")
+                    self.assertEqual(app_obj.state.runtime.outbox.list_revisions("frame-prod-1", "ifrs/note"), [])
+
+                    # Explicit dev/test flag keeps ungoverned opt-in behavior
+                    os.environ["RE_LANGSTACK_ALLOW_UNGOVERNED_TOOLS"] = "true"
+                    r_opt_in = await client.post(
+                        "/tools/execute",
+                        json={
+                            "dispatchId": "d-mut-2",
+                            "operation": "ifrs.stage_artifact",
+                            "arguments": {
+                                "artifactKey": "ifrs/note",
+                                "content": "explicit opt-in draft",
+                                "expectedRevision": 0,
+                            },
+                        },
+                    )
+                    self.assertEqual(r_opt_in.status_code, 200, r_opt_in.text)
+                    self.assertEqual(r_opt_in.json()["result"]["receipt"]["revision"], 1)
+            finally:
+                await app_obj.state.runtime.stop()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    async def test_production_create_app_wires_acs_governance_port_from_env_and_enforces_deny_and_hmac(self) -> None:
+        import hmac as _hmac
+        import unittest.mock as _mock
+        from app import create_app
+        from tools import AcsGovernancePort, _hkdf_sha256_session_key, _jcs_bytes
+
+        master_hex = "0123456789abcdef" * 4
+        master_bytes = bytes.fromhex(master_hex)
+        calls: list[tuple[str, dict]] = []
+        mode = {"disposition": "deny", "tamper": False}
+
+        def _sign_reply(session_id: str, body: dict) -> dict:
+            sk = _hkdf_sha256_session_key(master_bytes, session_id)
+            sig = _hmac.new(sk, _jcs_bytes(body), hashlib.sha256).hexdigest()
+            if mode["tamper"]:
+                sig = "0" * 64
+            return {**body, "signature": sig}
+
+        def _guardian_handler(req: httpx.Request) -> httpx.Response:
+            payload = json.loads(req.content.decode("utf-8"))
+            method = payload["method"]
+            params = payload["params"]
+            calls.append((method, params))
+            if method == "handshake/hello":
+                sid = params["session_id"]
+                body = {"jsonrpc": "2.0", "id": payload["id"], "result": {"acs_version": "0.1.5", "ok": True}}
+                return httpx.Response(200, json=_sign_reply(sid, body))
+            sid = params["metadata"]["session_id"]
+            body = {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"disposition": mode["disposition"], "reason": f"test-{mode['disposition']}"},
+            }
+            return httpx.Response(200, json=_sign_reply(sid, body))
+
+        mock_transport = httpx.MockTransport(_guardian_handler)
+        orig_from_env = AcsGovernancePort.from_env
+
+        def _from_env_with_transport(cls, **_kw):
+            return orig_from_env(transport=mock_transport)
+
+        saved = {
+            k: os.environ.pop(k, None)
+            for k in (
+                "LANGSTACK_ACS_URL",
+                "LANGSTACK_ACS_MASTER_KEY",
+                "RE_LANGSTACK_ALLOW_UNGOVERNED_TOOLS",
+            )
+        }
+        os.environ["LANGSTACK_ACS_URL"] = "https://acs.internal.test/acs"
+        os.environ["LANGSTACK_ACS_MASTER_KEY"] = master_hex
+        try:
+            with _mock.patch.object(AcsGovernancePort, "from_env", classmethod(_from_env_with_transport)):
+                # Production create_app call with NO injected governance_port
+                app_obj = create_app(self.tmp.name, aauth_resource=self.verifier)
+            await app_obj.state.runtime.start()
+            try:
+                self._seed_steward(app_obj)
+
+                async with self._signed_client(app_obj) as client:
+                    # 1. ACS Guardian returns deny -> 403 forbidden, nothing committed
+                    mode["disposition"] = "deny"
+                    r_deny = await client.post(
+                        "/tools/execute",
+                        json={
+                            "dispatchId": "d-gov-deny",
+                            "operation": "ifrs.stage_artifact",
+                            "arguments": {"artifactKey": "ifrs/gov", "content": "blocked", "expectedRevision": 0},
+                        },
+                    )
+                    self.assertEqual(r_deny.status_code, 403, r_deny.text)
+                    self.assertEqual(r_deny.json()["code"], "forbidden")
+                    self.assertEqual(app_obj.state.runtime.outbox.list_revisions("frame-prod-1", "ifrs/gov"), [])
+                    self.assertEqual([m for m, _ in calls], ["handshake/hello", "steps/toolCallRequest"])
+
+                    # 2. ACS Guardian returns signed allow -> 200 and commits revision 1
+                    calls.clear()
+                    mode["disposition"] = "allow"
+                    r_allow = await client.post(
+                        "/tools/execute",
+                        json={
+                            "dispatchId": "d-gov-allow",
+                            "operation": "ifrs.stage_artifact",
+                            "arguments": {"artifactKey": "ifrs/gov", "content": "approved", "expectedRevision": 0},
+                        },
+                    )
+                    self.assertEqual(r_allow.status_code, 200, r_allow.text)
+                    self.assertEqual(r_allow.json()["result"]["receipt"]["revision"], 1)
+                    self.assertEqual([m for m, _ in calls], ["steps/toolCallRequest", "steps/toolCallResult"])
+
+                    # 3. Tampered ACS Guardian HMAC signature -> fail-closed 403
+                    mode["tamper"] = True
+                    r_bad_sig = await client.post(
+                        "/tools/execute",
+                        json={
+                            "dispatchId": "d-gov-tamper",
+                            "operation": "ifrs.stage_artifact",
+                            "arguments": {"artifactKey": "ifrs/gov", "content": "tampered", "expectedRevision": 1},
+                        },
+                    )
+                    self.assertEqual(r_bad_sig.status_code, 403, r_bad_sig.text)
+                    self.assertEqual(r_bad_sig.json()["code"], "forbidden")
+            finally:
+                await app_obj.state.runtime.stop()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    async def test_acs_governance_port_verifies_rfc8785_whole_number_floats_and_redacts_transport_errors(self) -> None:
+        import hmac as _hmac
+        from jcs import jcs_dumps
+        from tools import AcsGovernancePort, _hkdf_sha256_session_key
+
+        master_bytes = bytes.fromhex("fedcba9876543210" * 4)
+
+        def _sign_jcs(session_id: str, body: dict) -> dict:
+            sk = _hkdf_sha256_session_key(master_bytes, session_id)
+            sig = _hmac.new(sk, jcs_dumps(body).encode("utf-8"), hashlib.sha256).hexdigest()
+            return {**body, "signature": sig}
+
+        # Verify ES6 / RFC 8785 §3.2.2.3 number formatting across boundary ranges
+        # (matching Node/Guardian JSON.stringify).
+        es6_vectors = [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.0, "1"),
+            (1767139200000.0, "1767139200000"),
+            (float(2**53), "9007199254740992"),
+            (1e17, "100000000000000000"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (0.00001, "0.00001"),
+            (0.00005, "0.00005"),
+            (1e-6, "0.000001"),
+            (1e-7, "1e-7"),
+        ]
+        for num, expected_text in es6_vectors:
+            self.assertEqual(jcs_dumps(num), expected_text, f"RFC 8785 mismatch for {num!r}")
+
+        # Guardian replies carry integral floats (1.0, 2.0**53), 1e17, and small
+        # decimals (0.00001, 0.00005) signed with ES6/RFC 8785 canonical JSON.
+        def _float_guardian(req: httpx.Request) -> httpx.Response:
+            payload = json.loads(req.content.decode("utf-8"))
+            method = payload["method"]
+            params = payload["params"]
+            if method == "handshake/hello":
+                sid = params["session_id"]
+                body = {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {"acs_version": "0.1.5", "ok": True, "timestamp": 1767139200000.0},
+                }
+                return httpx.Response(200, json=_sign_jcs(sid, body))
+            sid = params["metadata"]["session_id"]
+            body = {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "disposition": "allow",
+                    "reason": "jcs-float-ok",
+                    "score": 0.00005,
+                    "small": 0.00001,
+                    "largeInt": float(2**53),
+                    "scale": 1e17,
+                    "timestamp": 1767139200000.0,
+                },
+            }
+            return httpx.Response(200, json=_sign_jcs(sid, body))
+
+        port = AcsGovernancePort(
+            "https://acs.internal.test/acs",
+            master_key=master_bytes,
+            transport=httpx.MockTransport(_float_guardian),
+        )
+        decision = await port.evaluate(
+            "steps/toolCallRequest",
+            {"continuationId": "k-float", "assistantId": "a-1", "tool": "ifrs.stage_artifact"},
+        )
+        self.assertEqual(decision, {"disposition": "allow", "reason": "jcs-float-ok"})
+
+        # Non-RFC-8785 signature (over plain json.dumps with 1.0) must be rejected.
+        def _non_jcs_guardian(req: httpx.Request) -> httpx.Response:
+            payload = json.loads(req.content.decode("utf-8"))
+            sid = payload["params"].get("session_id") or payload["params"]["metadata"]["session_id"]
+            body = {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {"acs_version": "0.1.5", "ok": True, "score": 1.0},
+            }
+            sk = _hkdf_sha256_session_key(master_bytes, sid)
+            non_jcs = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            sig = _hmac.new(sk, non_jcs, hashlib.sha256).hexdigest()
+            return httpx.Response(200, json={**body, "signature": sig})
+
+        bad_port = AcsGovernancePort(
+            "https://acs.internal.test/acs",
+            master_key=master_bytes,
+            transport=httpx.MockTransport(_non_jcs_guardian),
+        )
+        denied = await bad_port.evaluate(
+            "steps/toolCallRequest",
+            {"continuationId": "k-bad-jcs", "assistantId": "a-1", "tool": "ifrs.stage_artifact"},
+        )
+        self.assertEqual(denied, {"disposition": "deny", "reason": "guardian_signature_invalid"})
+
+        # Transport error must return a fixed reason code without leaking URL/exception text.
+        def _failing_transport(req: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("secret-internal-url https://acs.secret.internal/acs refused")
+
+        down_port = AcsGovernancePort(
+            "https://acs.secret.internal/acs",
+            master_key=master_bytes,
+            transport=httpx.MockTransport(_failing_transport),
+        )
+        down = await down_port.evaluate(
+            "steps/toolCallRequest",
+            {"continuationId": "k-down", "assistantId": "a-1", "tool": "ifrs.stage_artifact"},
+        )
+        self.assertEqual(down, {"disposition": "deny", "reason": "guardian_unavailable"})
 
 
 if __name__ == "__main__":
