@@ -935,9 +935,27 @@ class ProductionGovernancePortTests(unittest.IsolatedAsyncioTestCase):
             sig = _hmac.new(sk, jcs_dumps(body).encode("utf-8"), hashlib.sha256).hexdigest()
             return {**body, "signature": sig}
 
-        # Guardian replies carry integral floats (1.0, 1767139200000.0) signed
-        # with RFC 8785 canonical JSON (1, 1767139200000), which plain
-        # json.dumps(sort_keys=True) would have formatted as 1.0 / 1767139200000.0.
+        # Verify ES6 / RFC 8785 §3.2.2.3 number formatting across boundary ranges
+        # (matching Node/Guardian JSON.stringify).
+        es6_vectors = [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.0, "1"),
+            (1767139200000.0, "1767139200000"),
+            (float(2**53), "9007199254740992"),
+            (1e17, "100000000000000000"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (0.00001, "0.00001"),
+            (0.00005, "0.00005"),
+            (1e-6, "0.000001"),
+            (1e-7, "1e-7"),
+        ]
+        for num, expected_text in es6_vectors:
+            self.assertEqual(jcs_dumps(num), expected_text, f"RFC 8785 mismatch for {num!r}")
+
+        # Guardian replies carry integral floats (1.0, 2.0**53), 1e17, and small
+        # decimals (0.00001, 0.00005) signed with ES6/RFC 8785 canonical JSON.
         def _float_guardian(req: httpx.Request) -> httpx.Response:
             payload = json.loads(req.content.decode("utf-8"))
             method = payload["method"]
@@ -957,7 +975,10 @@ class ProductionGovernancePortTests(unittest.IsolatedAsyncioTestCase):
                 "result": {
                     "disposition": "allow",
                     "reason": "jcs-float-ok",
-                    "score": 1.0,
+                    "score": 0.00005,
+                    "small": 0.00001,
+                    "largeInt": float(2**53),
+                    "scale": 1e17,
                     "timestamp": 1767139200000.0,
                 },
             }

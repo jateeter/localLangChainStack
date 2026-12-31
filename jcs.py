@@ -1,29 +1,44 @@
 """RFC 8785 JSON Canonicalization Scheme (JCS) shared by app, tools, and mcp_acs."""
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 import math
 from typing import Any
+
+
+def _es6_number(value: float) -> str:
+    """ECMAScript Number::toString (RFC 8785 3.2.2.3) from repr's shortest round-trip digits."""
+    if not math.isfinite(value):
+        raise ValueError(f"JCS does not permit non-finite numbers: {value!r}")
+    if value == 0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    _, digit_tuple, exponent = Decimal(repr(abs(value))).as_tuple()
+    raw = "".join(map(str, digit_tuple))
+    digits = raw.rstrip("0")
+    exponent += len(raw) - len(digits)
+    k = len(digits)
+    n = exponent + k
+    if k <= n <= 21:
+        out = digits + "0" * (n - k)
+    elif 0 < n <= 21:
+        out = digits[:n] + "." + digits[n:]
+    elif -6 < n <= 0:
+        out = "0." + "0" * (-n) + digits
+    else:
+        e = n - 1
+        out = digits[0] + ("." + digits[1:] if k > 1 else "") + "e" + ("+" if e >= 0 else "-") + str(abs(e))
+    return sign + out
 
 
 def _jcs_number(value: int | float) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
+        # Python ints beyond 2^53 serialize verbatim; JS/Guardian payloads never emit them.
         return str(value)
-    if not math.isfinite(value):
-        raise ValueError(f"JCS does not permit non-finite numbers: {value!r}")
-    if value == 0.0:
-        return "0"
-    if value.is_integer() and abs(value) < (1 << 53):
-        return str(int(value))
-    text = repr(value)
-    if "e" in text or "E" in text:
-        mantissa, exp = text.lower().split("e", 1)
-        exp_num = int(exp)
-        sign = "+" if exp_num >= 0 else "-"
-        return f"{mantissa}e{sign}{abs(exp_num)}"
-    return text
+    return _es6_number(value)
 
 
 def jcs_dumps(value: Any) -> str:
